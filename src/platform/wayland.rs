@@ -54,9 +54,24 @@ pub fn run(config_path: Option<std::path::PathBuf>) -> Result<()> {
         .context("wlr-layer-shell is not available on this compositor")?;
     let output_state = OutputState::new(&globals, &qh);
 
+    let is_kde = ["XDG_CURRENT_DESKTOP", "XDG_SESSION_DESKTOP"]
+        .iter()
+        .filter_map(|key| std::env::var(key).ok())
+        .any(|value| value.to_ascii_lowercase().contains("kde"))
+        || std::env::var_os("KDE_FULL_SESSION").is_some();
     let surface = compositor_state.create_surface(&qh);
-    let layer =
-        layer_shell.create_layer_surface(&qh, surface, Layer::Background, Some("widdgyy"), None);
+    // KWin maps the Background layer onto the same layer as plasmashell's
+    // desktop window, so the wallpaper can end up hidden behind it. The Bottom
+    // layer is above the Plasma desktop and below normal windows. The "desktop"
+    // namespace also makes KWin classify the surface as a desktop window
+    // instead of a normal one, so Show Desktop leaves it visible.
+    let layer = if is_kde {
+        Layer::Bottom
+    } else {
+        Layer::Background
+    };
+    let namespace = if is_kde { "desktop" } else { "widdgyy" };
+    let layer = layer_shell.create_layer_surface(&qh, surface, layer, Some(namespace), None);
     layer.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
     layer.set_exclusive_zone(-1);
     layer.set_keyboard_interactivity(KeyboardInteractivity::None);
