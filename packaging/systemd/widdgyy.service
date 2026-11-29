@@ -1,0 +1,21 @@
+[Unit]
+Description=Widdgyy Wayland layer-shell wallpaper engine
+Documentation=file:/usr/share/widdgyy/README.md
+# KWin must have created the Plasma desktop and panel before widdgyy maps its
+# layer surface, otherwise the surface can end up in the wrong layer.
+After=graphical-session.target plasma-plasmashell.service
+Wants=plasma-plasmashell.service
+PartOf=graphical-session.target
+ConditionEnvironment=XDG_SESSION_TYPE=wayland
+
+[Service]
+Type=simple
+# systemd user units do not inherit the full Plasma session environment, so
+# select the KDE layer/namespace explicitly instead of relying on detection.
+Environment=WIDDGY_PLATFORM=kde
+ExecStart=/usr/bin/widdgyy
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target
