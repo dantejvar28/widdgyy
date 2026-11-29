@@ -1,0 +1,19 @@
+{
+    "KPackageStructure": "Plasma/Wallpaper",
+    "KPlugin": {
+        "Authors": [
+            {
+                "Name": "Widdgyy contributors"
+            }
+        ],
+        "Category": "",
+        "Description": "Fully transparent Plasma wallpaper that lets a layer-shell wallpaper show through while Plasma keeps drawing the desktop icons and widgets",
+        "EnabledByDefault": true,
+        "Icon": "preferences-desktop-wallpaper",
+        "Id": "com.github.widdgyy.transparent",
+        "License": "GPL-3.0-or-later",
+        "Name": "Widdgyy Transparent",
+        "Version": "1.0"
+    },
+    "X-Plasma-API-Minimum-Version": "6.0"
+}
