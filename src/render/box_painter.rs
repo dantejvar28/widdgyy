@@ -18,7 +18,7 @@ use crate::scene::Node;
 
 use super::media::MediaStore;
 
-pub fn paint_shadows(node: &Node, transform: &Affine, canvas: &mut Scene) {
+pub fn paint_shadows(node: &Node, transform: &Affine, canvas: &mut Scene, render_scale: f64) {
     if node.style.effects.box_shadows.is_empty() {
         return;
     }
@@ -40,7 +40,9 @@ pub fn paint_shadows(node: &Node, transform: &Affine, canvas: &mut Scene) {
             (width + offset_x + spread) as f64,
             (height + offset_y + spread) as f64,
         );
-        let std_dev = (blur / 2.0) as f64;
+        // Vello's blur sigma is in device pixels, while CSS blur is in CSS
+        // pixels; follow the root render scale.
+        let std_dev = (blur / 2.0) as f64 * render_scale;
         if shadow.inset {
             let clip =
                 RoundedRect::from_rect(Rect::new(0.0, 0.0, width as f64, height as f64), radius);

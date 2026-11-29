@@ -330,16 +330,18 @@ impl Compositor {
     }
 
     /// Upload the shadow list for the next composite, in paint order (later
-    /// items are drawn on top). Offsets are in pixels.
-    pub fn set_shadows(&mut self, queue: &Queue, items: &[ShadowItem]) {
+    /// items are drawn on top). Offsets are in CSS pixels and are converted to
+    /// physical texture pixels with `render_scale`.
+    pub fn set_shadows(&mut self, queue: &Queue, items: &[ShadowItem], render_scale: f64) {
         let count = items.len().min(MAX_SHADOW_ITEMS);
+        let scale = render_scale as f32;
         let mut data = Vec::with_capacity(SHADOW_UNIFORM_BYTES as usize / 4);
         data.extend_from_slice(&[count as f32, 0.0, 0.0, 0.0]);
         for item in items.iter().take(count) {
             let [r, g, b, a] = item.color;
             data.extend_from_slice(&[
-                item.offset[0] / self.width as f32,
-                item.offset[1] / self.height as f32,
+                item.offset[0] * scale / self.width as f32,
+                item.offset[1] * scale / self.height as f32,
                 item.slot as f32,
                 0.0,
                 r,
@@ -361,13 +363,16 @@ impl Compositor {
     }
 
     /// Draw the prepared video into an offscreen target so it can be blurred.
+    /// `render_scale` converts CSS to physical pixels and `mask_scale` shrinks
+    /// the result to the backdrop texture resolution.
     pub fn render_video_to(
         &self,
         device: &Device,
         queue: &Queue,
         target: &TextureView,
         video: &VideoFrame,
-        scale: f32,
+        render_scale: f32,
+        mask_scale: f32,
         region: Option<Scissor>,
     ) {
         let Some(bind_group) = &self.video_bind_group else {
@@ -393,8 +398,9 @@ impl Compositor {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            let width = self.width as f32 * scale;
-            let height = self.height as f32 * scale;
+            let width = self.width as f32 * mask_scale;
+            let height = self.height as f32 * mask_scale;
+            let scale = render_scale * mask_scale;
             let x = (video.x * scale).clamp(0.0, width);
             let y = (video.y * scale).clamp(0.0, height);
             let draw_width = (video.width * scale).min(width - x).max(0.0);
@@ -460,6 +466,7 @@ impl Compositor {
         encoder: &mut CommandEncoder,
         target: &TextureView,
         video: Option<&VideoFrame>,
+        render_scale: f64,
     ) {
         let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
             label: Some("widdgyy composite"),
@@ -481,10 +488,11 @@ impl Compositor {
         if let Some(video) = video
             && let Some(bind_group) = &self.video_bind_group
         {
-            let x = video.x.max(0.0).min(self.width as f32);
-            let y = video.y.max(0.0).min(self.height as f32);
-            let width = video.width.min(self.width as f32 - x).max(0.0);
-            let height = video.height.min(self.height as f32 - y).max(0.0);
+            let scale = render_scale as f32;
+            let x = (video.x * scale).max(0.0).min(self.width as f32);
+            let y = (video.y * scale).max(0.0).min(self.height as f32);
+            let width = (video.width * scale).min(self.width as f32 - x).max(0.0);
+            let height = (video.height * scale).min(self.height as f32 - y).max(0.0);
             if width > 0.0 && height > 0.0 {
                 pass.set_pipeline(&self.video_pipeline);
                 pass.set_bind_group(0, bind_group, &[]);

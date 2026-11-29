@@ -1,0 +1,19 @@
+{
+    "KPackageStructure": "KWin/Script",
+    "KPlugin": {
+        "Authors": [
+            {
+                "Name": "Widdgyy contributors"
+            }
+        ],
+        "Description": "Keeps widdgyy layer surfaces below the Plasma desktop window so icons, widgets and the desktop context menu stay visible",
+        "EnabledByDefault": false,
+        "Icon": "preferences-desktop-wallpaper",
+        "Id": "widdgyy-stacking",
+        "License": "GPL-3.0-or-later",
+        "Name": "Widdgyy Desktop Stacking",
+        "Version": "1.0"
+    },
+    "X-Plasma-API": "javascript",
+    "X-Plasma-MainScript": "code/main.js"
+}

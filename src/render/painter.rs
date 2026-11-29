@@ -31,6 +31,9 @@ pub struct Painter<'a> {
     /// When false the fast video path skips the sampled text shadows; those
     /// are rendered by the GPU shadow layer instead.
     pub inline_shadows: bool,
+    /// Physical pixels per CSS pixel. Applied at the scene root so layout stays
+    /// in CSS units while rasterization uses the buffer resolution.
+    pub scale: f64,
 }
 
 impl<'a> Painter<'a> {
@@ -39,6 +42,7 @@ impl<'a> Painter<'a> {
             text,
             media,
             inline_shadows: true,
+            scale: 1.0,
         }
     }
 
@@ -56,20 +60,17 @@ impl<'a> Painter<'a> {
     ) {
         let mut indices: Vec<usize> = (0..sticker_scene.roots.len()).collect();
         indices.sort_by_key(|index| sticker_scene.roots[*index].z_index);
+        let root = Affine::scale(self.scale);
         for index in indices {
-            self.paint_node(
-                &sticker_scene.roots[index],
-                Affine::IDENTITY,
-                skip_uid,
-                canvas,
-            );
+            self.paint_node(&sticker_scene.roots[index], root, skip_uid, canvas);
         }
     }
 
     /// Paint a single root (and its subtree) into its own scene. Used by the
     /// offscreen filter path to isolate filtered roots.
     pub fn paint_root(&mut self, node: &Node, canvas: &mut Scene) {
-        self.paint_node(node, Affine::IDENTITY, None, canvas);
+        let root = Affine::scale(self.scale);
+        self.paint_node(node, root, None, canvas);
     }
 
     /// Paint the glyph coverage of every text node that has a text-shadow.
@@ -132,10 +133,11 @@ impl<'a> Painter<'a> {
     pub fn paint_layers(&mut self, sticker_scene: &StickerScene, layers: &mut Vec<FilterLayer>) {
         let mut indices: Vec<usize> = (0..sticker_scene.roots.len()).collect();
         indices.sort_by_key(|index| sticker_scene.roots[*index].z_index);
+        let root = Affine::scale(self.scale);
         for index in indices {
-            let root = &sticker_scene.roots[index];
+            let node = &sticker_scene.roots[index];
             let mut builder = LayerBuilder::default();
-            self.paint_node_into(root, Affine::IDENTITY, &mut builder);
+            self.paint_node_into(node, root, &mut builder);
             layers.extend(builder.finish());
         }
     }
@@ -269,7 +271,7 @@ impl<'a> Painter<'a> {
     }
 
     fn paint_decoration(&mut self, node: &Node, base: &Affine, canvas: &mut Scene) {
-        box_painter::paint_shadows(node, base, canvas);
+        box_painter::paint_shadows(node, base, canvas, self.scale);
         box_painter::paint_background(node, base, canvas, self.media);
         box_painter::paint_border(node, base, canvas, self.media);
         match &node.kind {

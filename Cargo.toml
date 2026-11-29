@@ -32,6 +32,7 @@ smithay-client-toolkit = { version = "0.21", default-features = false, features 
 ureq = "3.5"
 vello = "0.11"
 wayland-client = { version = "0.31", features = ["system"] }
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 wgpu = "30.0"
 
 [features]

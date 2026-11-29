@@ -5,7 +5,18 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
 BIN="${ROOT_DIR}/target/release/widdgyy"
 
-if [[ ! -x "${BIN}" || "${ROOT_DIR}/Cargo.toml" -nt "${BIN}" ]]; then
+needs_build=false
+if [[ ! -x "${BIN}" ]]; then
+  needs_build=true
+elif [[ "${ROOT_DIR}/Cargo.toml" -nt "${BIN}" || "${ROOT_DIR}/Cargo.lock" -nt "${BIN}" ]]; then
+  needs_build=true
+elif [[ -n "$(find "${ROOT_DIR}/src" "${ROOT_DIR}/python" -type f -newer "${BIN}" -print -quit 2>/dev/null)" ]]; then
+  # Cargo.toml alone is not enough: source edits must also trigger a rebuild,
+  # otherwise the launcher silently runs the previous binary.
+  needs_build=true
+fi
+
+if [[ "${needs_build}" == true ]]; then
   echo "Building widdgyy (release)..." >&2
   (cd "${ROOT_DIR}" && cargo build --release --locked)
 fi
