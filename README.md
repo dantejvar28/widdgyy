@@ -73,7 +73,7 @@ The [Bonsai](docs/assets/showcase/bonsai.gif) and [Neon Terminal](docs/assets/sh
 
 - **Python scene DSL:** `config.py` with `Text`, `Clock`, `ApiText`, `Video`, `Image`, `Gif`, `HBox`, `VBox`, `Grid`; loops and constants are allowed, styling stays in CSS.
 - **CSS, not ad-hoc properties:** selectors, specificity, `!important`, inheritance, custom properties (`--accent` / `var()`), `calc()`/`min()`/`max()`/`clamp()`, media queries, shorthands, gradients, shadows, borders, transforms, clipping, flex and grid.
-- **Browser-like effects:** recursive offscreen layers for nested `filter: blur()`/`drop-shadow()`, `backdrop-filter` on video, multi-layer masks with `mask-mode`, and `border-image` with slice/width/outset/repeat.
+- **Browser-like effects:** recursive offscreen layers for nested `filter: blur()`/`drop-shadow()`, `backdrop-filter` on a single background video or image, multi-layer masks with `mask-mode`, and `border-image` with slice/width/outset/repeat.
 - **Static CSS parsed once:** the frame loop never parses colors, lengths or selectors.
 - **Bounded caches:** text shaping and media assets have hard limits; reloading drops the old scene and releases its assets.
 - **Animations:** `@keyframes` for transform, opacity, colors, background-color, text-shadow and custom properties, with delay/duration/direction/iteration/fill-mode.
@@ -245,7 +245,7 @@ Implemented in the renderer:
 - Background: color, multiple image layers, `url()`, linear/radial/conic gradients, position, size, repeat, clip/origin, blend mode.
 - Border/outline: width, style, color, radius, outline, `border-image` with source/slice/width/outset/repeat and the shorthand.
 - Text: family, size, weight, style, stretch, live OpenType features, line-height, letter/word spacing, alignment/last-line alignment, indent, direction, decoration, transform, white-space, wrapping, overflow/ellipsis, multi-line `line-clamp`, shadows, `font` shorthand.
-- Effects: opacity, box-shadow (including inset), text-shadow, color filters, nested `blur()`/`drop-shadow()`, individual translate/rotate/scale, transform/transform-origin, clip-path shapes and `path()`, isolation, object-fit/object-position, multi-layer masks with `mask-mode`, `backdrop-filter` on video.
+- Effects: opacity, box-shadow (including inset), text-shadow, color filters, nested `blur()`/`drop-shadow()`, individual translate/rotate/scale, transform/transform-origin, clip-path shapes and `path()`, isolation, object-fit/object-position, multi-layer masks with `mask-mode`, `backdrop-filter` on a single background video or image.
 - Layout: block formatting with margin collapsing, flex (direction, wrap, justify, align/place-*, gap, order, grow/shrink and `flex-basis` as the flex base) and CSS grid (explicit/implicit tracks, `repeat()`/`minmax()`, named areas, `grid-area`, spans, sparse/dense auto-flow, intrinsic track sizing and item/content alignment).
 - Animations: `@keyframes` applied at runtime for transform, opacity, color, background-color, text-shadow and custom properties; timing functions, delay, direction, iteration and fill modes.
 - Transitions: hot-reload style changes animate opacity, transform, colors, text-shadow and custom properties with duration/delay/easing; layout transitions are still pending.
@@ -261,7 +261,7 @@ The exhaustive property-by-property reference and the complete list of unsupport
 - Media features such as `scripting`, `prefers-contrast` and `forced-colors` are not implemented; unknown features do not match.
 - `font-variation-settings` is parsed but not applied; synthetic small caps are not generated.
 - `vertical-align` only aligns the text block inside its box (no inline formatting context); `text-indent` does not change first-line wrapping.
-- `backdrop-filter` requires the video fast path; `mask-composite` supports only additive composition.
+- `backdrop-filter` requires the single-video or single-image fast path; gradients, multiple background layers, nested images and spatial-filtered images fall back without backdrop blur. `mask-composite` supports only additive composition.
 - GPU text shadows sit behind the overlay texture, so an opaque element/page background can hide them.
 - Spatial filters below `mask-image`/`mix-blend-mode` and blend modes across offscreen groups are not supported.
 - Pseudo-elements other than `::before`/`::after`; generated content is limited to string `content` (no `attr()`, counters or images).
@@ -273,10 +273,11 @@ The render loop is event-driven:
 
 - The Wayland event loop waits with a 16 ms timeout only when a GIF/video/API sticker is active; otherwise it wakes every 200 ms for the clock.
 - Background video uses a fast compositor: the newest NV12 frame is uploaded to two GPU planes and converted to RGB in a shader, while the static Vello overlay is cached and only re-rasterized when text/API content changes. Video playback no longer re-runs Vello over the whole 1080p scene.
+- A single static background image uses the same fast compositor: the decoded RGBA image is uploaded once, its CSS colour filters are composed into one shader matrix, and the cached overlay is composited on top. The image is only re-uploaded when its path or revision changes.
 - Text is shaped once per content/style pair and cached (bounded to 512 entries). Painting reuses the shaped glyph runs.
 - Text-shadow blur slots are cached and the animated sigma is quantized, so a moving glow only re-blurs when the radius crosses a step instead of every frame.
-- The backdrop filter renders the video at 35% resolution with two separable blur iterations, scissored to the panel union; overlay and shadow blurs keep four.
-- Shadow and backdrop blur passes are scissored to their content region instead of the full screen, the backdrop video downsample is scissored to the same region, and the shadow blur slots are cached.
+- The backdrop filter renders the background video or image at 35% resolution with two separable blur iterations, scissored to the panel union; overlay and shadow blurs keep four.
+- Shadow and backdrop blur passes are scissored to their content region instead of the full screen, the backdrop background downsample is scissored to the same region, and the shadow blur slots are cached.
 - `./scripts/perf-sample.sh 10` samples CPU, RSS and total GPU utilization of a running instance for before/after comparisons (GPU readings include the desktop and are noisy).
 - Styles are resolved and layout runs only on load, reload and resize, not per frame.
 - Images are decoded once and shared with `Arc`; the image cache is bounded to 64 entries and pruned on reload.

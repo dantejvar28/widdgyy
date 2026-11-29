@@ -7,9 +7,65 @@
 //! adapter is available.
 
 use widdgyy::render::filter::{FilterCompositor, LayerSpec, Scissor, SpatialFilter};
+use widdgyy::render::{BackgroundFrame, ColorFilter, Compositor, ImageFrame};
 
 const WIDTH: u32 = 64;
 const HEIGHT: u32 = 64;
+
+#[test]
+fn composites_background_image_with_color_filter() {
+    let Some((device, queue)) = device() else {
+        eprintln!("no GPU adapter available; skipping image compositor assertion");
+        return;
+    };
+    let mut compositor = Compositor::new(&device, wgpu::TextureFormat::Rgba8Unorm, WIDTH, HEIGHT);
+    let texels = vec![[255_u8, 255, 255, 255]; 4].concat();
+    let data = std::sync::Arc::new(vello::peniko::ImageData {
+        data: vello::peniko::Blob::from(texels),
+        format: vello::peniko::ImageFormat::Rgba8,
+        alpha_type: vello::peniko::ImageAlphaType::Alpha,
+        width: 2,
+        height: 2,
+    });
+    let color = ColorFilter::from_filters(&[widdgyy::css::properties::Filter::Brightness(0.5)])
+        .expect("brightness is a colour filter");
+    let frame = ImageFrame {
+        data,
+        x: 0.0,
+        y: 0.0,
+        width: WIDTH as f32,
+        height: HEIGHT as f32,
+        key: (1, 1),
+        color,
+    };
+    compositor.prepare_image(&device, &queue, Some(&frame));
+
+    let target = test_texture(
+        &device,
+        "image target",
+        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+    );
+    let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    compositor.encode(
+        &device,
+        &queue,
+        &mut encoder,
+        &target_view,
+        Some(BackgroundFrame::Image(&frame)),
+        1.0,
+    );
+    queue.submit(Some(encoder.finish()));
+
+    let pixels = read_back(&device, &queue, &target);
+    let center = (32 * WIDTH as usize + 32) * 4;
+    assert!(
+        (pixels[center] as i32 - 128).abs() <= 2,
+        "brightness(0.5) must halve the white source, got {}",
+        pixels[center]
+    );
+    assert_eq!(pixels[center + 3], 255, "opaque image must keep alpha");
+}
 
 #[test]
 fn renders_blur_and_drop_shadow() {

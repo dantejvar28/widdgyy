@@ -4,6 +4,7 @@
 //! Painting and GPU presentation.
 
 pub mod box_painter;
+pub mod color_filter;
 pub mod compositor;
 pub mod effects_painter;
 pub mod engine;
@@ -13,7 +14,8 @@ pub mod media_painter;
 pub mod painter;
 pub mod text_painter;
 
-pub use compositor::{Compositor, VideoFrame};
+pub use color_filter::ColorFilter;
+pub use compositor::{BackgroundFrame, Compositor, ImageFrame, VideoFrame};
 
 /// One CSS text shadow ready for the GPU: standard deviation of the blur,
 /// offset in pixels and straight-alpha colour.

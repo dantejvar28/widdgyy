@@ -18,7 +18,10 @@ use wgpu::{
 };
 
 use super::ShadowDraw;
-use super::compositor::{Compositor, MAX_SHADOW_ITEMS, MAX_SHADOW_SLOTS, ShadowItem, VideoFrame};
+use super::compositor::{
+    BackgroundFrame, Compositor, ImageFrame, MAX_SHADOW_ITEMS, MAX_SHADOW_SLOTS, ShadowItem,
+    VideoFrame,
+};
 use super::filter::{FilterCompositor, FilterLayer, LayerItem, LayerSpec, Scissor, SpatialFilter};
 
 pub struct GpuRenderer {
@@ -416,26 +419,35 @@ impl GpuRenderer {
             .context("Vello backdrop mask rasterization")
     }
 
-    /// Composite the newest video frame and the cached overlay to the surface.
+    /// Composite the newest video/image frame and the cached overlay to the
+    /// surface.
     pub fn render_composite(
         &mut self,
         video: Option<&VideoFrame>,
+        image: Option<&ImageFrame>,
         backdrop_radius: Option<f32>,
         backdrop_region: Option<[f32; 4]>,
     ) -> Result<()> {
         self.compositor
             .prepare_video(&self.device, &self.queue, video);
-        if let (Some(video), Some(radius)) = (video, backdrop_radius) {
+        self.compositor
+            .prepare_image(&self.device, &self.queue, image);
+        let background = match (video, image) {
+            (Some(video), _) => Some(BackgroundFrame::Video(video)),
+            (None, Some(image)) => Some(BackgroundFrame::Image(image)),
+            (None, None) => None,
+        };
+        if let (Some(background), Some(radius)) = (background.as_ref(), backdrop_radius) {
             let (backdrop_width, backdrop_height) = backdrop_extent(self.width, self.height);
             let mask_scale = crate::app::BACKDROP_MASK_SCALE * self.render_scale;
             let scissor = backdrop_region.and_then(|region| {
                 scaled_scissor(region, mask_scale, backdrop_width, backdrop_height)
             });
-            self.compositor.render_video_to(
+            self.compositor.render_background_to(
                 &self.device,
                 &self.queue,
                 &self.backdrop_source_view,
-                video,
+                background,
                 self.render_scale as f32,
                 crate::app::BACKDROP_MASK_SCALE as f32,
                 scissor,
@@ -487,7 +499,7 @@ impl GpuRenderer {
             &self.queue,
             &mut encoder,
             &view,
-            video,
+            background,
             self.render_scale,
         );
         self.queue.submit(Some(encoder.finish()));

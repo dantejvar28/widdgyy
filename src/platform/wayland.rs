@@ -388,6 +388,7 @@ impl OutputSurface {
             }
             if let Err(error) = gpu.render_composite(
                 plan.video.as_ref(),
+                plan.image.as_ref(),
                 self.runtime.backdrop_radius(),
                 self.runtime.backdrop_region(),
             ) {
