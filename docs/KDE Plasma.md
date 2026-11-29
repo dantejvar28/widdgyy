@@ -8,12 +8,14 @@ the wallpaper above Plasma's desktop window and below normal windows. This
 guide covers install, behavior, scaling, autostart, the optional icons
 integration and troubleshooting.
 
-> **Single output in this build.** Widdgyy currently creates one layer surface
-> with `output = None`; the compositor decides which output it lands on. On a
-> multi-monitor desk the other outputs keep their normal Plasma wallpaper.
-> Multi-output and hotplug are Phase 2/3 of the
-> [KDE Plasma Support Plan](KDE%20Plasma%20Support%20Plan.md) and are **not**
-> part of this build. See [Current limitations](#current-limitations).
+> **Multi-output is implemented; hardware validation is pending.** Widdgyy
+> creates one layer surface, runtime and renderer per output, at startup and on
+> hotplug, with per-output fractional scale. Without flags every output gets
+> the wallpaper; `--output NAME` restricts it to one. Two-monitor, mixed-scale,
+> mirror and hotplug testing is still manual-pending because the development
+> host has one physical output. See
+> [Multi-output and hotplug](#multi-output-and-hotplug) and
+> [Current limitations](#current-limitations).
 
 ## Requirements
 
@@ -57,6 +59,8 @@ installed by any package; enable it explicitly (see
 widdgyy
 # or a specific scene
 widdgyy --config ~/my-scene/config.py
+# only one screen (exact wl_output name, see kscreen-doctor -o)
+widdgyy --output HDMI-A-1
 ```
 
 Configuration is read from `~/.config/widdgyy/config.py`, falling back to
@@ -92,6 +96,9 @@ Why `Bottom` + `"desktop"`:
 - The surface keeps an empty input region, so right-click and desktop input
   pass through to Plasma. The Plasma panel is in the Above layer and stays on
   top of widdgyy.
+
+Every output's surface uses the same layer and namespace; only the per-output
+logical size, scale and buffer differ.
 
 ### Desktop icons caveat
 
@@ -132,10 +139,11 @@ RUST_LOG=widdgyy=debug widdgyy
 At startup:
 
 ```text
-INFO  widdgyy::platform::wayland > platform Kde: layer bottom, namespace "desktop", instance lock /run/user/1000/widdgyy.lock
+INFO  widdgyy::platform::wayland > platform Kde: layer bottom, namespace "desktop", output all, instance lock /run/user/1000/widdgyy.lock
 ```
 
-On a configure you should see one line per size/scale change:
+On a configure you should see one line per size/scale change. On a multi-output
+desk there is one line per output, each with that output's own scale:
 
 ```text
 DEBUG widdgyy::platform::wayland > layer configure: logical 1536x864, scale 1.250, physical 1920x1080
@@ -144,6 +152,58 @@ DEBUG widdgyy::platform::wayland > layer configure: logical 1536x864, scale 1.25
 If `scale` is `1.000` and `physical` equals the logical size at 125%, the
 fractional-scale or viewporter global is missing. `wayland-info` and
 [`scripts/kde-diagnose.sh`](../scripts/kde-diagnose.sh) report both globals.
+
+## Multi-output and hotplug
+
+Widdgyy creates one `wlr-layer-shell` surface per output. Each surface owns its
+own `Runtime`, `GpuRenderer`, `wp_viewport` and `wp_fractional_scale_v1`,
+keyed by the `wl_output` id. Surfaces are created for outputs present at
+startup and for outputs announced later.
+
+- **All outputs by default.** Without `--output`, every enabled output gets the
+  wallpaper. Layout is resolved per output, so `100vw`/`100vh` and media
+  queries use that output's logical size.
+- **Per-output scale.** Fractional scale is negotiated per surface. On a
+  mixed-scale desk (for example 100% + 150%) each output keeps its own buffer
+  scale; compare the `layer configure` lines to verify each one.
+- **Hotplug.** A new output gets a surface when it is announced. Mode, name and
+  scale changes are applied to the existing surface, and the next layer
+  configure resizes it. Disconnecting an output destroys its surface and
+  releases its GPU resources (renderer first, then the layer surface) while
+  widdgyy keeps running, so a reconnected output can get a new surface. If the
+  compositor closes the last surface, widdgyy exits.
+- **`--output NAME`.** Render only on the output whose `wl_output` name matches
+  exactly (`HDMI-A-1`, `DP-1`, `eDP-1`, ...). Names are case-sensitive; there
+  are no globs or position-based selectors. Other outputs keep their Plasma
+  wallpaper.
+
+The filter is passive: naming an output that is not connected yet is not an
+error. Widdgyy keeps running and logs once, then creates the surface when the
+output appears:
+
+```text
+WARN  widdgyy::platform::wayland > waiting for output "DP-1"; available outputs: HDMI-A-1; waiting for it to appear
+```
+
+Find the exact names in the `Output:` lines of `kscreen-doctor -o` or in
+[`scripts/kde-diagnose.sh`](../scripts/kde-diagnose.sh).
+
+All outputs load the same config file; only the layout viewport differs per
+output. Per-output config files are not supported.
+
+### Per-output media cost
+
+Each output owns a full runtime, renderer, config watcher and media pipeline;
+none of these are shared between outputs yet. A video wallpaper is decoded once
+per output, images and GIF frames are decoded per output, and every output
+holds its own GPU textures and scene caches. Two 1080p outputs therefore
+roughly double video decode, GPU memory and animated GPU work compared with one
+output. Static scenes are cheaper, but their scene and text caches are still
+duplicated.
+
+Use `--output NAME` when the wallpaper is only wanted on one screen. Sharing
+the config watcher, decoded images/GIF frames and possibly a video pipeline
+across outputs is follow-up work.
 
 ## Layer and namespace overrides
 
@@ -196,6 +256,11 @@ its desktop window, which is what `X-KDE-autostart-after=panel` and
 `X-KDE-autostart-phase=2` provide. A manual `widdgyy` launch is safe with the
 single-instance guard.
 
+To start with the wallpaper on one output only, add the flag to the entry or
+unit (for example `Exec=widdgyy --output HDMI-A-1` in
+`~/.config/autostart/widdgyy.desktop`, or an `ExecStart=` override for the
+systemd unit) and log in again.
+
 ## Desktop icons and plasmoids
 
 If icons, FolderView widgets or desktop interaction must stay visible, install
@@ -237,10 +302,14 @@ when layer-shell, fractional scale or viewporter is missing. Use
 
 | Symptom | Likely cause | Fix |
 | --- | --- | --- |
-| No wallpaper visible, Plasma wallpaper stays | Another instance is already running, widdgyy exited, or the surface is on another output. | `pgrep -a widdgyy`; run with `RUST_LOG=widdgyy=debug`; on multi-monitor this build renders one output only. |
+| No wallpaper visible, Plasma wallpaper stays | No instance is running, startup failed, or `--output` names a different output. | `pgrep -a widdgyy`; run with `RUST_LOG=widdgyy=debug`; look for `created layer surface` versus `waiting for output`. |
+| Wallpaper missing on one of several outputs | That output is disabled in Plasma, `--output` restricts rendering to another screen, or surface creation failed for it. | Compare `kscreen-doctor -o` with the `created layer surface for output` logs; run without `--output`; check `cannot create surface` errors. |
+| `--output` seems ignored | The name does not match exactly (it is case-sensitive) or the output has not been announced yet. | Copy the name from the `Output:` line of `kscreen-doctor -o`; the warning lists available outputs. |
+| A screen stays on the Plasma wallpaper after hotplug | The surface was not recreated after the output was re-announced, or its name changed. | Check `created`/`removed layer surface` logs; restart widdgyy; run `scripts/kde-diagnose.sh` while it is running. |
+| CPU, GPU or RAM grows with the number of screens | Expected: each output decodes media and owns a renderer and video pipeline. | Limit rendering with `--output NAME`; see [Per-output media cost](#per-output-media-cost). |
 | Wallpaper hidden behind the Plasma desktop | Wrong layer/namespace (for example Background in normal mode), or the surface was created before plasmashell. | Use the KDE defaults (`bottom`/`desktop`); start via the autostart entry after the panel; check the `platform ... layer ...` log line. |
 | Wrong ordering after `systemctl --user restart plasma-plasmashell` | The Plasma desktop window was recreated and stacking changed. Bottom normally survives; the icons integration re-applies its constraint. | Restart widdgyy once. For the icons mode, confirm **Widdgyy Desktop Stacking** is still enabled. |
-| Text is blurry / wrong scale | Fractional-scale or viewporter missing, or the buffer is 1:1 at 125%/150%. | Run `scripts/kde-diagnose.sh`; check the `layer configure` log; lower the scale in System Settings (Display & Monitor) as a temporary workaround. |
+| Text is blurry / wrong scale | Fractional-scale or viewporter missing, or the buffer is 1:1 at 125%/150%. On a mixed-scale desk, only one output may be wrong. | Run `scripts/kde-diagnose.sh`; check each output's `layer configure` line; lower the scale in System Settings (Display & Monitor) as a temporary workaround. |
 | Duplicate wallpaper / flicker | Autostart plus a manual launch on a build without the single-instance guard, or the unit and the autostart entry are both installed. | `pgrep -c -x widdgyy` must print 1; uninstall one autostart path. |
 | "wlr-layer-shell is not available on this compositor" | Not a layer-shell compositor (GNOME/Mutter) or a broken session. | Use Plasma/Wayland or a wlroots compositor; run `wayland-info`. |
 | Desktop icons are covered by the wallpaper | Default KDE mode sits above Plasma's desktop window. | Use the [icons integration](KDE%20Plasma%20Icons.md), or disable desktop icons/FolderView. |
@@ -252,26 +321,37 @@ The [KWin scripting console](KDE%20Plasma%20Icons.md#verify) (KRunner ->
 
 ## Current limitations
 
-- **Single output.** This build creates one layer surface with `output = None`.
-  Only one output shows the live wallpaper, and `--output` selection does not
-  exist yet. Multi-output, per-output scale and hotplug are Phase 2/3 in the
-  [plan](KDE%20Plasma%20Support%20Plan.md) and are not claimed here.
-- **Per-output media cost is not implemented.** When multi-output lands, each
-  output will need its own runtime and renderer; sharing decoded images may
-  keep memory bounded, but video pipelines may decode once per output. See the
-  plan's Phase 2 for the intended behavior and cost notes.
+- **Multi-output is implemented; hardware validation is pending.** One layer
+  surface, runtime and renderer per output, with hotplug handling and
+  per-output fractional scale. It has been validated end-to-end on a single
+  physical output (layer `1`, windowType `Desktop`, desktopWindow `true`,
+  1536x864 logical -> 1920x1080 physical at 1.25). Two-monitor, mixed-scale,
+  mirrored-output and physical hotplug testing remain **manual-pending**: the
+  development host has one output (HDMI-A-1 at 125%).
+- **Output selection is exact-name only.** `--output` matches the `wl_output`
+  name case-sensitively; there are no globs, connector aliases, position-based
+  selectors or per-output config files. Naming an absent output is not an error:
+  widdgyy waits for it and logs the available names.
+- **Per-output media cost.** Every output owns its runtime, renderer, config
+  watcher and media pipeline. Video is decoded once per output and images/GIF
+  frames are decoded per output, so CPU, GPU memory and animated GPU work grow
+  roughly linearly with the number of screens. Shared watchers/caches and a
+  possible shared video pipeline are follow-up work. Use `--output` to limit
+  the cost.
 - **Desktop icons are not supported in the default mode.** Use the optional
   [icons integration](KDE%20Plasma%20Icons.md), which has its own caveats (no
-  fallback wallpaper, one-time plasmashell restart, one output today).
+  fallback wallpaper, one-time plasmashell restart). The integration is
+  configured per screen; combining it with multi-output has not been validated
+  on hardware.
 - **Plasma 5.27 / KWin 5 is not guaranteed.** KWin 5 has different layer
   behavior; only Plasma 6.8+ is tested.
 - **GNOME/Mutter is unsupported.** Mutter does not implement
   `zwlr_layer_shell_v1`; there is no X11/Windows backend.
 - **HDR and color management** are out of scope; output color handling is left
   to KWin.
-- **Manual test coverage.** The development machine has one physical output
-  (HDMI-A-1 at 125%), so multi-monitor and mixed-scale claims remain
-  manual-pending.
+
+Update this section when two-monitor, mixed-scale, mirror and hotplug hardware
+validation is completed.
 
 ## Related documentation
 

@@ -365,7 +365,7 @@ fi
 
 if [[ "${#PROBLEMS[@]}" -eq 0 ]]; then
   say "  OK: KDE Wayland session with layer-shell, fractional-scale and viewporter."
-  say "  Single-output build: one layer surface, chosen by the compositor."
+  say "  Multi-output build: one layer surface per output, created at startup and on hotplug."
   exit 0
 fi
 

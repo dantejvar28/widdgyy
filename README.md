@@ -171,7 +171,7 @@ The package build runs in `~/.cache/widdgyy-makepkg`, not in the cloned reposito
 
 ### KDE Plasma
 
-The KDE-specific behavior, scaling checks, autostart, optional desktop-icons integration and troubleshooting are documented in the [KDE Plasma guide](docs/KDE%20Plasma.md). **This build renders a single output**: one layer surface with `output = None`, chosen by the compositor. Multi-output and hotplug are tracked in Phase 2/3 of the [KDE Plasma Support Plan](docs/KDE%20Plasma%20Support%20Plan.md) and are not available yet.
+The KDE-specific behavior, scaling checks, autostart, optional desktop-icons integration and troubleshooting are documented in the [KDE Plasma guide](docs/KDE%20Plasma.md). Multi-output is implemented: one layer surface, runtime and renderer per output, created at startup and on hotplug. `--output NAME` (for example `--output HDMI-A-1`) restricts rendering to one screen. Two-monitor, mixed-scale, mirror and hotplug validation is still manual-pending because the development host has one output; see the guide's [limitations](docs/KDE%20Plasma.md#current-limitations).
 
 ## Configuration
 
