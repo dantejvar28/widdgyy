@@ -28,6 +28,9 @@ styles.css ───► Stylesheet ──► Cascade ──► ComputedStyle (ty
 - The fast video path draws a background video as a single textured quad and composites a cached Vello overlay. Vello only re-rasterizes the overlay when clocks/API/text/resize change, not per video frame.
 - Scenes with spatial filters use a recursive offscreen layer tree: each group rasterizes into an accumulation texture, child groups composite into it, and the group's filter/clip/opacity is applied when it composites into its parent.
 - The Wayland event loop waits 200 ms when idle and 16 ms while animated media/API work is active.
+- Layer-shell configures are logical. When the compositor advertises `wp_fractional_scale_v1` and `wp_viewporter`, the buffer is allocated at `round(logical × scale)` and the viewport maps it back to the logical surface size; `wl_surface` buffer scale stays 1. CSS, layout and `--dump-layout` stay in logical units. Compositors without those protocols keep the previous 1:1 path.
+- Only one GUI instance runs per user session: the platform host takes a `flock` on `$XDG_RUNTIME_DIR/widdgyy.lock` (falling back to the temp directory) after argument parsing. Diagnostic commands never take it.
+- KDE sessions are detected from `XDG_CURRENT_DESKTOP`/`XDG_SESSION_DESKTOP`/`KDE_FULL_SESSION`, overridable with `WIDDGY_PLATFORM=kde|wlroots`. KDE uses `Layer::Bottom`/`desktop`; wlroots keeps `Layer::Background`/`widdgyy`. `--layer`/`--namespace` override both.
 
 ## Style modules
 
@@ -82,8 +85,9 @@ Painters read typed `ComputedStyle` fields. They never compare property-name str
 
 - `GpuRenderer` owns the surface, Vello renderer, intermediate texture, blitter, filter compositor and layer textures.
 - Filter layers reuse a scratch Vello target and one set of blur textures. Each nesting depth lazily allocates one full-screen accumulation texture (and a shared clip-mask scratch), so simple scenes do not pay for the eight-level cap.
-- Shadow and backdrop filters use separate `FilterCompositor` instances. Shadow masks run at half resolution with four blur iterations; the backdrop runs at 35% resolution with two. Shadow sigma is quantized to 0.5 px and each slot's blur is cached until the sigma or the glyph mask changes.
-- Filter passes accept an optional scissor. Backdrop blur/composite is limited to the union of panel boxes plus blur margin, and the video downsample pass is scissored to the same region; shadow blur/composite is limited to the union of shadowed text plus a conservative animation margin. Shadow blur passes use mask-resolution coordinates while the final shadow composite uses full-resolution slot coordinates.
+- Shadow and backdrop filters use separate `FilterCompositor` instances. Shadow masks run at `SHADOW_MASK_SCALE` (0.5) of the physical buffer with four blur iterations; the backdrop runs at 35% with two. Shadow sigma is quantized to 0.5 px and each slot's blur is cached until the sigma or the glyph mask changes.
+- `Runtime::render_scale` / `GpuRenderer::render_scale` hold physical pixels per CSS pixel. Painters apply it once at the scene root; GPU scissors and regions multiply it with the mask scale; video rectangles and shadow offsets convert from CSS to physical at the compositor boundary. Applying it twice would blur or crop the result, so regions stay logical all the way down to those boundaries.
+- Filter passes accept an optional scissor. Backdrop blur/composite is limited to the union of panel boxes plus blur margin, and the video downsample pass is scissored to the same region; shadow blur/composite is limited to the union of shadowed text plus a conservative animation margin. Shadow blur passes use mask-resolution coordinates while the final shadow composite uses full-resolution slot coordinates, both including the render scale.
 - Resizing recreates the intermediate, scratch, blur, shadow and backdrop textures and drops the accumulation pool; the surface and device stay alive.
 - The renderer is dropped before the layer surface (`Drop for WaylandState`), matching the required Wayland/wgpu destruction order.
 - Vello's image atlas is internal and bounded by the images referenced in the current scene.
@@ -135,6 +139,7 @@ The video path uses NVDEC/NV12, avoids the per-frame CPU RGBA conversion, and co
 - `@import` is rejected with a log message; `@layer` blocks are flattened without ordering.
 - External SVG clip paths and `clip-path: url(...)` are not fetched.
 - The CSS support matrix (including parsed-only properties) is maintained in the Configuration & Styling Guide.
-- Media preference changes are picked up on reload; there is no live desktop-theme subscription. Output scale factor is still fixed at 1.0, so `resolution` reports 1dppx.
+- Media preference changes are picked up on reload; there is no live desktop-theme subscription. The output scale is used for rasterization (`wp_fractional_scale_v1` when available, otherwise the integer output scale), and `resolution` media queries report it.
+- Only one layer surface is created today (output `None`), so multiple monitors are not yet handled per output.
 - GPU text shadows are composited behind the whole overlay texture. An opaque element background painted in the overlay can hide them; without video, a full-screen opaque page background does so.
 - B8 leftovers: overlay static/dynamic caching, dynamic shadow-slot count, and per-pass GPU frame timing.

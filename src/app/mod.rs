@@ -94,6 +94,9 @@ pub struct Runtime {
     last_animation_sample: Instant,
     auto_config: bool,
     dirty: bool,
+    /// Physical pixels per CSS pixel. Layout and styles stay in CSS units;
+    /// painters and GPU passes multiply by this value.
+    render_scale: f64,
 }
 
 /// What the platform should draw for the current frame.
@@ -164,6 +167,7 @@ impl Runtime {
             last_animation_sample: Instant::now() - Duration::from_secs(1),
             auto_config: false,
             dirty: true,
+            render_scale: viewport.scale_factor.max(0.1) as f64,
         };
         runtime.media.set_base_dir(runtime.config.config_dir());
         runtime.apply_styles_and_layout();
@@ -218,6 +222,34 @@ impl Runtime {
         self.viewport.height = height;
         self.apply_styles_and_layout();
         self.dirty = true;
+    }
+
+    /// Physical pixels per CSS pixel used for rasterization.
+    pub fn render_scale(&self) -> f64 {
+        self.render_scale
+    }
+
+    /// Update the fractional scale. Layout stays logical; styles and layout
+    /// only re-run when the value actually changes (the `resolution` media
+    /// feature depends on it).
+    pub fn set_scale(&mut self, scale: f64) {
+        let scale = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
+        if (self.render_scale - scale).abs() < 1e-4 {
+            return;
+        }
+        self.render_scale = scale;
+        self.viewport.scale_factor = scale as f32;
+        self.apply_styles_and_layout();
+        log::debug!("render scale set to {scale:.3}");
+    }
+
+    /// Scale for a mask rasterized at `mask_scale` of the CSS resolution.
+    fn mask_scale(&self, mask_scale: f64) -> f64 {
+        mask_scale * self.render_scale
     }
 
     fn start_watcher(&mut self) {
@@ -450,9 +482,10 @@ impl Runtime {
         if self.shadow_items.is_empty() {
             return;
         }
-        clear_scene(&mut self.shadow_mask, self.viewport, SHADOW_MASK_SCALE);
+        let scale = self.mask_scale(SHADOW_MASK_SCALE);
+        clear_scene(&mut self.shadow_mask, self.viewport, scale);
         let mut painter = Painter::new(&mut self.text, &mut self.media);
-        painter.paint_text_masks(&self.scene, &mut self.shadow_mask, SHADOW_MASK_SCALE);
+        painter.paint_text_masks(&self.scene, &mut self.shadow_mask, scale);
     }
 
     /// Rasterize the boxes of backdrop-filter panels. The mask is static until
@@ -499,9 +532,10 @@ impl Runtime {
         if radius.is_none() {
             return;
         }
-        clear_scene(&mut self.backdrop_mask, self.viewport, BACKDROP_MASK_SCALE);
+        let scale = self.mask_scale(BACKDROP_MASK_SCALE);
+        clear_scene(&mut self.backdrop_mask, self.viewport, scale);
         let mut painter = Painter::new(&mut self.text, &mut self.media);
-        painter.paint_backdrop_masks(&self.scene, &mut self.backdrop_mask, BACKDROP_MASK_SCALE);
+        painter.paint_backdrop_masks(&self.scene, &mut self.backdrop_mask, scale);
     }
 
     /// Prepare the next frame. Fast path videos are drawn as a single wgpu
@@ -544,9 +578,10 @@ impl Runtime {
             let shadows_updated = overlay_updated || shadows_due;
             if overlay_updated {
                 self.canvas.reset();
-                clear_scene(&mut self.canvas, self.viewport, 1.0);
+                clear_scene(&mut self.canvas, self.viewport, self.render_scale);
                 let mut painter = Painter::new(&mut self.text, &mut self.media);
                 painter.inline_shadows = false;
+                painter.scale = self.render_scale;
                 painter.paint_filtered(&self.scene, &mut self.canvas, Some(uid));
                 self.overlay_dirty = false;
             }
@@ -583,11 +618,12 @@ impl Runtime {
 
     fn prepare_full(&mut self, has_filtered_root: bool) -> FramePlan {
         self.canvas.reset();
-        clear_scene(&mut self.canvas, self.viewport, 1.0);
+        clear_scene(&mut self.canvas, self.viewport, self.render_scale);
 
         if !has_filtered_root {
             let mut painter = Painter::new(&mut self.text, &mut self.media);
             painter.inline_shadows = false;
+            painter.scale = self.render_scale;
             painter.paint(&self.scene, &mut self.canvas);
             self.rebuild_shadows();
             self.rebuild_shadow_mask();
@@ -609,6 +645,7 @@ impl Runtime {
 
         let mut layers = Vec::with_capacity(self.scene.roots.len());
         let mut painter = Painter::new(&mut self.text, &mut self.media);
+        painter.scale = self.render_scale;
         painter.paint_layers(&self.scene, &mut layers);
         self.layers = layers;
         self.overlay_dirty = false;

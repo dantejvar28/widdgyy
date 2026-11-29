@@ -7,6 +7,12 @@
 //! GStreamer video sink. This module replaces only the window/surface part with
 //! `smithay-client-toolkit` + `wgpu`; text uses `cosmic-text` and video is
 //! handled by the media module.
+//!
+//! Fractional scaling: KWin (and other compositors) configure layer surfaces in
+//! logical coordinates while advertising a preferred buffer scale through
+//! `wp_fractional_scale_v1`. The buffer is allocated in physical pixels and
+//! `wp_viewport` maps it back to the logical surface size, which keeps text
+//! crisp at 125%/150% without touching CSS layout units.
 
 use std::num::NonZeroU32;
 use std::ptr::NonNull;
@@ -33,16 +39,59 @@ use smithay_client_toolkit::{
     },
 };
 use wayland_client::{
-    Connection, Proxy, QueueHandle,
+    Connection, Dispatch, Proxy, QueueHandle,
     globals::registry_queue_init,
     protocol::{wl_output, wl_region, wl_surface},
 };
+use wayland_protocols::wp::fractional_scale::v1::client::{
+    wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
+    wp_fractional_scale_v1::{Event as FractionalScaleEvent, WpFractionalScaleV1},
+};
+use wayland_protocols::wp::viewporter::client::{
+    wp_viewport::WpViewport, wp_viewporter::WpViewporter,
+};
 
+use super::LaunchOptions;
+use super::instance::InstanceGuard;
+use super::session::{self, LayerKind};
 use crate::app::Runtime;
 use crate::css::Viewport;
 use crate::render::GpuRenderer;
 
-pub fn run(config_path: Option<std::path::PathBuf>) -> Result<()> {
+/// Denominator of the fractional-scale protocol: 120 = 1.0.
+const FRACTIONAL_SCALE_DENOMINATOR: f64 = 120.0;
+
+/// Bind an optional global. The protocol is not required: wlroots compositors
+/// without fractional scale fall back to the integer output scale (or 1.0).
+macro_rules! bind_optional {
+    ($globals:expr, $qh:expr, $iface:ty) => {{
+        use wayland_client::Proxy as _;
+        match $globals.bind::<$iface, WaylandState, ()>($qh, 1..=<$iface>::interface().version, ())
+        {
+            Ok(proxy) => Some(proxy),
+            Err(error) => {
+                log::debug!("{} unavailable: {error}", <$iface>::interface().name);
+                None
+            }
+        }
+    }};
+}
+
+pub fn run(options: LaunchOptions) -> Result<()> {
+    // Only the GUI path takes the lock: diagnostics commands must stay usable
+    // while a wallpaper is running.
+    let _instance = InstanceGuard::acquire()?;
+
+    let platform = session::detect_session_platform();
+    let layer_kind = options.layer.unwrap_or_else(|| platform.default_layer());
+    let namespace = options
+        .namespace
+        .unwrap_or_else(|| platform.default_namespace().to_string());
+    log::info!(
+        "platform {platform:?}: layer {layer_kind}, namespace {namespace:?}, instance lock {}",
+        _instance.path().display()
+    );
+
     let connection = Connection::connect_to_env()
         .context("cannot connect to Wayland; widdgyy requires a wlr-layer-shell compositor")?;
     let (globals, event_queue) = registry_queue_init(&connection)?;
@@ -53,25 +102,36 @@ pub fn run(config_path: Option<std::path::PathBuf>) -> Result<()> {
     let layer_shell = LayerShell::bind(&globals, &qh)
         .context("wlr-layer-shell is not available on this compositor")?;
     let output_state = OutputState::new(&globals, &qh);
+    let fractional_scale_manager = bind_optional!(&globals, &qh, WpFractionalScaleManagerV1);
+    let viewporter = bind_optional!(&globals, &qh, WpViewporter);
+    let output_scale = output_scale_hint(&output_state);
+    let scale = if viewporter.is_some() {
+        output_scale
+    } else {
+        1.0
+    };
 
-    let is_kde = ["XDG_CURRENT_DESKTOP", "XDG_SESSION_DESKTOP"]
-        .iter()
-        .filter_map(|key| std::env::var(key).ok())
-        .any(|value| value.to_ascii_lowercase().contains("kde"))
-        || std::env::var_os("KDE_FULL_SESSION").is_some();
     let surface = compositor_state.create_surface(&qh);
     // KWin maps the Background layer onto the same layer as plasmashell's
     // desktop window, so the wallpaper can end up hidden behind it. The Bottom
     // layer is above the Plasma desktop and below normal windows. The "desktop"
     // namespace also makes KWin classify the surface as a desktop window
     // instead of a normal one, so Show Desktop leaves it visible.
-    let layer = if is_kde {
-        Layer::Bottom
-    } else {
-        Layer::Background
-    };
-    let namespace = if is_kde { "desktop" } else { "widdgyy" };
-    let layer = layer_shell.create_layer_surface(&qh, surface, layer, Some(namespace), None);
+    let layer = layer_shell.create_layer_surface(
+        &qh,
+        surface,
+        platform_layer(layer_kind),
+        Some(namespace.as_str()),
+        None,
+    );
+    // One viewport and one fractional-scale object per surface. The viewport
+    // sets the logical destination, the surface keeps buffer scale 1.
+    let viewport = viewporter
+        .as_ref()
+        .map(|viewporter| viewporter.get_viewport(layer.wl_surface(), &qh, ()));
+    let fractional_scale = fractional_scale_manager
+        .as_ref()
+        .map(|manager| manager.get_fractional_scale(layer.wl_surface(), &qh, ()));
     layer.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
     layer.set_exclusive_zone(-1);
     layer.set_keyboard_interactivity(KeyboardInteractivity::None);
@@ -83,10 +143,17 @@ pub fn run(config_path: Option<std::path::PathBuf>) -> Result<()> {
     layer.set_size(0, 0);
     layer.commit();
 
-    let runtime = match config_path {
+    let mut runtime = match options.config_path {
         Some(path) => Runtime::new(path, Viewport::default())?,
         None => Runtime::from_default_config(Viewport::default())?,
     };
+    runtime.set_scale(scale);
+
+    let logical = (
+        runtime.viewport().width as u32,
+        runtime.viewport().height as u32,
+    );
+    let (width, height) = session::physical_size(logical, scale);
 
     let mut instance_descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
     instance_descriptor.backends =
@@ -111,19 +178,23 @@ pub fn run(config_path: Option<std::path::PathBuf>) -> Result<()> {
             .context("creating wgpu surface from the layer surface")?
     };
 
-    let width = runtime.viewport().width as u32;
-    let height = runtime.viewport().height as u32;
-    let gpu = GpuRenderer::new(&instance, wgpu_surface, width, height)?;
+    let gpu = GpuRenderer::new(&instance, wgpu_surface, width, height, scale)?;
 
     let mut state = WaylandState {
         registry_state: RegistryState::new(&globals),
         output_state,
         _layer: layer,
+        viewport,
+        _fractional_scale: fractional_scale,
+        preferred_scale: None,
+        output_scale,
+        scale,
+        logical_width: 0,
+        logical_height: 0,
         gpu: Some(gpu),
         runtime,
         instance,
-        width,
-        height,
+        output: None,
         exit: false,
         last_frame: Instant::now(),
     };
@@ -153,23 +224,154 @@ pub fn run(config_path: Option<std::path::PathBuf>) -> Result<()> {
     Ok(())
 }
 
+fn platform_layer(kind: LayerKind) -> Layer {
+    match kind {
+        LayerKind::Background => Layer::Background,
+        LayerKind::Bottom => Layer::Bottom,
+    }
+}
+
+/// Integer output scale hint, used only until (or without) fractional scale.
+fn output_scale_hint(output_state: &OutputState) -> f64 {
+    output_state
+        .outputs()
+        .filter_map(|output| output_state.info(&output))
+        .map(|info| info.scale_factor.max(1) as f64)
+        .fold(1.0, f64::max)
+}
+
 wayland_client::delegate_noop!(WaylandState: ignore wl_region::WlRegion);
+wayland_client::delegate_noop!(WaylandState: ignore WpViewporter);
+wayland_client::delegate_noop!(WaylandState: ignore WpViewport);
+wayland_client::delegate_noop!(WaylandState: ignore WpFractionalScaleManagerV1);
+
+impl Dispatch<WpFractionalScaleV1, ()> for WaylandState {
+    fn event(
+        state: &mut Self,
+        _proxy: &WpFractionalScaleV1,
+        event: <WpFractionalScaleV1 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let FractionalScaleEvent::PreferredScale { scale } = event {
+            state.set_preferred_scale(scale as f64 / FRACTIONAL_SCALE_DENOMINATOR);
+        }
+    }
+}
 
 struct WaylandState {
     registry_state: RegistryState,
     output_state: OutputState,
+    /// Per-surface `wp_viewport` (logical destination) when viewporter exists.
+    viewport: Option<WpViewport>,
+    /// Keep the layer surface alive for the lifetime of the state.
     _layer: LayerSurface,
+    /// Per-surface `wp_fractional_scale_v1`; held alive to keep receiving
+    /// `preferred_scale`.
+    _fractional_scale: Option<WpFractionalScaleV1>,
+    /// Scale last advertised by `wp_fractional_scale_v1`, already divided by
+    /// 120. Takes priority over `output_scale` whenever it is present.
+    preferred_scale: Option<f64>,
+    /// Integer fallback from `OutputInfo.scale_factor`.
+    output_scale: f64,
+    /// Effective CSS-to-physical scale in use.
+    scale: f64,
+    /// Layer-shell configure size in logical (surface-local) pixels. Zero
+    /// until the first configure; no buffer is attached before that.
+    logical_width: u32,
+    logical_height: u32,
     gpu: Option<GpuRenderer>,
     runtime: Runtime,
     instance: wgpu::Instance,
-    width: u32,
-    height: u32,
+    /// Output the surface entered, used to pick its integer scale fallback.
+    output: Option<wl_output::WlOutput>,
     exit: bool,
     last_frame: Instant,
 }
 
 impl WaylandState {
+    /// Resolve the scale used for the next buffer.
+    ///
+    /// Fractional scale wins when advertised. Without viewporter the buffer
+    /// can not be larger than the surface, so the previous 1:1 behaviour is
+    /// kept instead of cropping an integer-scaled buffer.
+    fn effective_scale(&self) -> f64 {
+        if self.viewport.is_none() {
+            return 1.0;
+        }
+        self.preferred_scale.unwrap_or(self.output_scale).max(0.1)
+    }
+
+    fn set_preferred_scale(&mut self, scale: f64) {
+        if !scale.is_finite() || scale <= 0.0 {
+            return;
+        }
+        self.preferred_scale = Some(scale);
+        self.apply_scale_if_changed();
+    }
+
+    fn apply_scale_if_changed(&mut self) {
+        if self.logical_width == 0 || self.logical_height == 0 {
+            return;
+        }
+        if (self.effective_scale() - self.scale).abs() < 1e-4 {
+            return;
+        }
+        self.apply_geometry(self.logical_width, self.logical_height);
+    }
+
+    /// Resize the runtime (logical) and renderer (physical) for a configure.
+    fn apply_geometry(&mut self, logical_width: u32, logical_height: u32) {
+        self.logical_width = logical_width;
+        self.logical_height = logical_height;
+        let scale = self.effective_scale();
+        let (physical_width, physical_height) =
+            session::physical_size((logical_width, logical_height), scale);
+        if let Some(viewport) = &self.viewport {
+            viewport.set_destination(logical_width as i32, logical_height as i32);
+        }
+        self.scale = scale;
+        self.runtime.set_scale(scale);
+        self.runtime.resize(logical_width, logical_height);
+        if let Some(gpu) = &mut self.gpu {
+            gpu.resize(physical_width, physical_height, scale);
+        }
+        log::debug!(
+            "layer configure: logical {logical_width}x{logical_height}, \
+             scale {scale:.3}, physical {physical_width}x{physical_height}"
+        );
+        self.render();
+    }
+
+    fn refresh_output_scale(&mut self) {
+        let mut fallback = None;
+        let mut selected = None;
+        for output in self.output_state.outputs() {
+            let Some(info) = self.output_state.info(&output) else {
+                continue;
+            };
+            let scale = info.scale_factor.max(1) as f64;
+            if self.output.as_ref() == Some(&output) {
+                selected = Some(scale);
+                break;
+            }
+            fallback.get_or_insert(scale);
+        }
+        if let Some(scale) = selected.or(fallback)
+            && (scale - self.output_scale).abs() > 1e-6
+        {
+            self.output_scale = scale;
+            if self.preferred_scale.is_none() {
+                self.apply_scale_if_changed();
+            }
+        }
+    }
+
     fn render(&mut self) {
+        if self.logical_width == 0 || self.logical_height == 0 {
+            return;
+        }
         let plan = self.runtime.prepare_frame();
         let Some(gpu) = &mut self.gpu else {
             return;
@@ -231,8 +433,18 @@ impl CompositorHandler for WaylandState {
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
         _surface: &wl_surface::WlSurface,
-        _new_factor: i32,
+        new_factor: i32,
     ) {
+        // Fallback path only; fractional scale is authoritative when present.
+        if self.preferred_scale.is_some() {
+            return;
+        }
+        let scale = new_factor.max(1) as f64;
+        if (scale - self.output_scale).abs() < 1e-6 {
+            return;
+        }
+        self.output_scale = scale;
+        self.apply_scale_if_changed();
     }
 
     fn transform_changed(
@@ -258,8 +470,10 @@ impl CompositorHandler for WaylandState {
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
         _surface: &wl_surface::WlSurface,
-        _output: &wl_output::WlOutput,
+        output: &wl_output::WlOutput,
     ) {
+        self.output = Some(output.clone());
+        self.refresh_output_scale();
     }
 
     fn surface_leave(
@@ -267,8 +481,12 @@ impl CompositorHandler for WaylandState {
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
         _surface: &wl_surface::WlSurface,
-        _output: &wl_output::WlOutput,
+        output: &wl_output::WlOutput,
     ) {
+        if self.output.as_ref() == Some(output) {
+            self.output = None;
+            self.refresh_output_scale();
+        }
     }
 }
 
@@ -283,6 +501,7 @@ impl OutputHandler for WaylandState {
         _qh: &QueueHandle<Self>,
         _output: wl_output::WlOutput,
     ) {
+        self.refresh_output_scale();
     }
 
     fn update_output(
@@ -291,6 +510,7 @@ impl OutputHandler for WaylandState {
         _qh: &QueueHandle<Self>,
         _output: wl_output::WlOutput,
     ) {
+        self.refresh_output_scale();
     }
 
     fn output_destroyed(
@@ -299,6 +519,7 @@ impl OutputHandler for WaylandState {
         _qh: &QueueHandle<Self>,
         _output: wl_output::WlOutput,
     ) {
+        self.refresh_output_scale();
     }
 }
 
@@ -315,19 +536,23 @@ impl LayerShellHandler for WaylandState {
         configure: LayerSurfaceConfigure,
         _serial: u32,
     ) {
+        let fallback_width = if self.logical_width > 0 {
+            self.logical_width
+        } else {
+            self.runtime.viewport().width.max(1.0) as u32
+        };
+        let fallback_height = if self.logical_height > 0 {
+            self.logical_height
+        } else {
+            self.runtime.viewport().height.max(1.0) as u32
+        };
         let width = NonZeroU32::new(configure.new_size.0)
             .map(NonZeroU32::get)
-            .unwrap_or(self.width);
+            .unwrap_or(fallback_width);
         let height = NonZeroU32::new(configure.new_size.1)
             .map(NonZeroU32::get)
-            .unwrap_or(self.height);
-        self.width = width;
-        self.height = height;
-        self.runtime.resize(width, height);
-        if let Some(gpu) = &mut self.gpu {
-            gpu.resize(width, height);
-        }
-        self.render();
+            .unwrap_or(fallback_height);
+        self.apply_geometry(width, height);
     }
 }
 

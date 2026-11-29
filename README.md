@@ -10,8 +10,8 @@ Widdgyy is a native Rust application. There is no embedded Python runtime and no
 
 | Layer | Technology | Why |
 | --- | --- | --- |
-| Window / desktop integration | `smithay-client-toolkit` + `wlr-layer-shell` | Native background layer, anchors, exclusive zones, no decoration |
-| GPU rendering | `vello` + `wgpu` | Vector rendering on Vulkan/GL, GPU-composited transparency |
+| Window / desktop integration | `smithay-client-toolkit` + `wlr-layer-shell` | Native layer surface, anchors, exclusive zones, no decoration; KDE Plasma 6.8+ uses the Bottom layer and `desktop` namespace |
+| GPU rendering | `vello` + `wgpu` | Vector rendering on Vulkan/GL, GPU-composited transparency, fractional-scale buffers |
 | Text | `cosmic-text` + Vello glyph runs | Shaping, fallback fonts, wrapping and cacheable glyph runs without Pango |
 | Images / GIF | `image` | Decoded once, bounded cache, shared through `Arc` |
 | Video | GStreamer `playbin` + `appsink` (NV12) | Y/UV planes are uploaded to wgpu and converted by a shader; no GTK widget, overlay or CPU RGBA conversion |
@@ -30,7 +30,8 @@ Widdgyy is usable as a daily wallpaper engine, but it is still **alpha**:
 
 - The `config.py`/`config.jsonc` schema, the supported CSS surface, CLI flags and rendering internals may change between minor releases.
 - Keep a backup of `~/.config/widdgyy` and use `widdgyy --migrate-config` when moving a legacy JSONC config.
-- It is tested primarily on Hyprland with an NVIDIA GTX 1650; other compositors, GPU vendors and fractional-scale setups may need fixes.
+- It is tested primarily on Hyprland with an NVIDIA GTX 1650; other compositors, GPU vendors and setups may need fixes.
+- KDE Plasma 6.8+ (KWin) is supported in a dedicated mode; see [KDE Plasma](#kde-plasma) for the desktop-icon caveat.
 - Known CSS limitations are tracked in the [Configuration & Styling Guide](docs/Configuration%20%26%20Styling%20Guide.md#not-implemented); they are not silent failures.
 - There is no stable API/ABI guarantee yet.
 
@@ -83,10 +84,34 @@ The [Bonsai](docs/assets/showcase/bonsai.gif) and [Neon Terminal](docs/assets/sh
 
 ## Requirements
 
-- A Wayland compositor with `wlr-layer-shell` (Hyprland, Sway, river, Wayfire, etc.).
+- A Wayland compositor with `wlr-layer-shell` (Hyprland, Sway, river, Wayfire, etc.), or KDE Plasma 6.8+ on Wayland.
 - Rust 1.89 or newer.
 - GStreamer 1.20+ with the codecs you need (`gst-plugins-base`, `gst-plugins-good`, optional `gst-plugins-bad` / `gst-libav`).
 - A Vulkan or OpenGL driver.
+
+### KDE Plasma
+
+KWin 6.8.3 is the baseline. Widdgyy detects the KDE session from
+`XDG_CURRENT_DESKTOP` / `XDG_SESSION_DESKTOP` / `KDE_FULL_SESSION` and switches
+to `Layer::Bottom` with the `desktop` namespace. KWin then places the surface
+between the Plasma desktop and normal windows: `Meta+D` keeps it visible and
+right-click still opens Plasma's menu because the input region is empty.
+
+On a session that does not export those variables (for example a systemd user
+unit), set `WIDDGY_PLATFORM=kde` explicitly. `--layer background|bottom` and
+`--namespace NAME` override the defaults for advanced setups such as the
+transparent-wallpaper mode.
+
+Fractional scaling uses `wp_fractional_scale_v1` + `wp_viewporter` when KWin
+advertises them: at 125% the buffer is 1920x1080 while the surface stays
+1536x864 logical, so text is rendered crisply instead of upscaled.
+
+**Desktop icons caveat:** Plasma draws the wallpaper and desktop icons in the
+same window. A layer surface above it (the KDE default) covers the icons; below
+it, the opaque Plasma wallpaper hides widdgyy. The default mode is therefore
+intended for desktops without visible icons/FolderView. Keeping icons visible
+needs the planned Plasma integration (see
+`docs/KDE Plasma Support Plan.md`, Phase 5).
 
 ### Arch Linux
 
@@ -111,12 +136,18 @@ cargo build --release
 ./target/release/widdgyy
 # optional: use another config directory/file
 ./target/release/widdgyy --config /path/to/config.py
+# advanced: override the layer-shell layer/namespace (KDE defaults: bottom/desktop)
+./target/release/widdgyy --layer background --namespace widdgyy
 # audit unsupported CSS without opening a window
 ./target/release/widdgyy --check-css
 
 # build without GStreamer/video support
 cargo build --release --no-default-features
 ```
+
+Only one wallpaper instance can run per user session. A second GUI launch exits
+with a clear error instead of stacking another surface; `--check-css`,
+`--dump-layout` and `--migrate-config` do not take the lock.
 
 Or use the launcher, which builds on demand:
 
