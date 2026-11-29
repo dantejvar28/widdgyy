@@ -169,6 +169,10 @@ Build and install the Arch package (`/usr/bin/widdgyy`, assets in `/usr/share/wi
 
 The package build runs in `~/.cache/widdgyy-makepkg`, not in the cloned repository. The installed executable is `/usr/bin/widdgyy`; you can then remove the clone/build directory if you want.
 
+### KDE Plasma
+
+The KDE-specific behavior, scaling checks, autostart, optional desktop-icons integration and troubleshooting are documented in the [KDE Plasma guide](docs/KDE%20Plasma.md). **This build renders a single output**: one layer surface with `output = None`, chosen by the compositor. Multi-output and hotplug are tracked in Phase 2/3 of the [KDE Plasma Support Plan](docs/KDE%20Plasma%20Support%20Plan.md) and are not available yet.
+
 ## Configuration
 
 Widdgyy reads:

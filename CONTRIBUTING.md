@@ -51,6 +51,20 @@ cargo clippy --all-targets -- -D warnings
 
 `tests/offscreen_render.rs` renders a scene to a wgpu texture and reads the pixels back. It skips the GPU assertion when no adapter is available, so it still works in headless CI.
 
+## KDE Plasma Manual Checklist
+
+KWin and layer-shell behavior cannot be tested in headless CI. Changes touching `src/platform/`, the KDE docs or the autostart/icons scripts need a manual pass on KDE Plasma 6.8+ / Wayland. Run `./scripts/kde-diagnose.sh` first; it must exit 0.
+
+- [ ] Build and start: `cargo build --release && ./target/release/widdgyy`; the wallpaper appears above the Plasma wallpaper and below normal windows.
+- [ ] `Meta+D` ("Show Desktop") keeps the wallpaper visible; normal windows still cover it; the panel stays on top.
+- [ ] Right-click on an empty desktop area opens Plasma's context menu (input passes through).
+- [ ] Test scale 100%, 125% and 150% in System Settings -> Display & Monitor. At 125% the debug log must show `logical 1536x864, scale 1.250, physical 1920x1080` on a 1080p output, and text must stay crisp.
+- [ ] Autostart: `./scripts/install-kde-autostart.sh install`, log out/in; exactly one process (`pgrep -c -x widdgyy` prints 1) starts after the panel. Uninstall it afterwards unless the test needs it.
+- [ ] Icons mode: install `./scripts/install-kde-icons-integration.sh install`, run with `--layer background --namespace widdgyy`, select the transparent wallpaper, restart plasmashell once, and confirm icons/widgets/right-click work over the live wallpaper.
+- [ ] Restart plasmashell (`systemctl --user restart plasma-plasmashell.service`); the wallpaper survives, or a widdgyy restart restores it.
+
+State the tested Plasma/KWin version, scale and number of outputs in the PR. This build creates a single layer surface, so multi-monitor and hotplug remain manual-pending.
+
 ## Pull Requests
 
 - Open a PR against `develop`.
