@@ -1,17 +1,50 @@
 # KDE Plasma Support Plan
 
-Status: draft · 2026-11-28
+Status: implemented on branch `kde-plasma-support` · 2026-11-28
+(code complete for single output; hardware matrix pending)
 Goal: first-class support for KDE Plasma 6.8+ on Wayland, without regressing
 Hyprland/wlroots.
 
-## Current state
+## Implementation status
 
-- KWin 6.8.3 implements `zwlr_layer_shell_v1` v5 and advertises both
+| Phase | State | Evidence |
+| --- | --- | --- |
+| 0. Consolidate KDE mode | Done | session detection + tests, `--layer`/`--namespace`, `WIDDGY_PLATFORM`, single-instance lock, docs |
+| 1. Fractional scaling | Done | live log `logical 1536x864, scale 1.250, physical 1920x1080`; crisp screenshot; `cargo test --release` green |
+| 2. Multi-output | Done, hardware manual-pending | one surface/runtime/renderer per output; `--output`; unit tests |
+| 3. Output lifecycle | Done, hardware manual-pending | new/update/destroy/close, scale fallback, surface enter/leave, GPU-before-layer drop |
+| 4. Autostart/packaging | Done, not installed/enabled | `.desktop`, systemd unit, installer, isolated round-trip |
+| 5A. Transparent wallpaper + KWin script | Files done, runtime manual-pending | KPackage + KWin script accepted by `kpackagetool6`; installer round-trip |
+| 5B. Native Plasma plugin | Not started by decision | 5A covers the icons requirement; gate remains |
+| 6. Docs/diagnostics/CI | Done | KDE guide, `kde-diagnose.sh`, README/CONTRIBUTING, CI workflow |
+
+Commits: `716eab6` base, `5f0c639` autostart, `8ef1380` icons integration,
+`0ff1aa7` Phase 0/1, `84ba5a1` docs, `629c981` Phase 2/3, `b762454` CI,
+`fe8576a` docs follow-up.
+
+### Manual-pending (environment/hardware)
+
+- Two monitors, mixed scale, mirror mode, hotplug/replug and mode change.
+- Icons mode live test: install the plugin, select it per screen, restart
+  plasmashell once, enable the KWin script, run with `--layer background`.
+- Visual checks at 100% and 150% (125% passed).
+- Desktop right-click, virtual desktops/activities and panel overlap.
+- Plasma 5.27 is not covered; the baseline is Plasma 6.8+/KWin 6.8+.
+
+### Deferred optimizations
+
+- One shared config watcher instead of one watcher per output.
+- Shared decoded images/GIF frames across outputs; video pipelines are
+  per output for now.
+- The AUR package does not install autostart by default (intentional).
+
+## Verified on KDE 6.8.3
+
+- KWin implements `zwlr_layer_shell_v1` v5 and advertises both
   `wp_fractional_scale_manager_v1` and `wp_viewporter`.
-- KDE mode is implemented in `src/platform/wayland.rs`: `Layer::Bottom` plus
-  the `"desktop"` namespace, so KWin reports `windowType = Desktop` and places
-  the surface between the Plasma desktop and normal windows.
-- Verified on KDE 6.8.3:
+- KDE mode in `src/platform/wayland.rs`: `Layer::Bottom` plus the `"desktop"`
+  namespace, so KWin reports `windowType = Desktop` and places the surface
+  between the Plasma desktop and normal windows.
 
   | window | KWin layer | type |
   | --- | --- | --- |
@@ -21,20 +54,9 @@ Hyprland/wlroots.
   | Plasma panel | 3 = AboveLayer | Dock |
 
 - "Show Desktop" (`Meta+D`) leaves widdgyy visible.
+- `kde-diagnose.sh` exits 0 and reports the live window as
+  `layer=1, windowType=Desktop, desktopWindow=true`.
 - Hyprland path is unchanged (`Layer::Background`, namespace `"widdgyy"`).
-
-## Remaining gaps
-
-1. Fractional scaling: at 125% the buffer is 1536x864 and KWin upscales it to
-   1920x1080, so text is soft.
-2. Multi-output: only one layer surface is created, with `output = None`.
-3. Output lifecycle: `new_output` / `update_output` / `scale_factor_changed`
-   are empty; no hotplug, resolution or scale changes.
-4. Autostart: no `.desktop` or user unit; layer ordering depends on starting
-   after plasmashell.
-5. Desktop icons: Plasma draws wallpaper and icons in the same window. A
-   surface above it covers icons; below it is hidden by the wallpaper. Full
-   support requires a Plasma integration.
 
 ## Principles
 
