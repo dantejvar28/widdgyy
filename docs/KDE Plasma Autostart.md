@@ -24,10 +24,10 @@ affected.
 ## Prerequisites
 
 - Plasma 6.8+ running a Wayland session (`XDG_SESSION_TYPE=wayland`).
-- `widdgyy` installed and on the session `PATH`. `scripts/install-local-cli.sh`
-  puts it in `~/.local/bin`; `/usr/bin/widdgyy` comes from the package.
-  The autostart entry uses `Exec=widdgyy`, so a binary outside `PATH` will not
-  start.
+- `widdgyy` installed. `scripts/install-local-cli.sh` puts it in
+  `~/.local/bin`; `/usr/bin/widdgyy` comes from the package.
+  The installer resolves the absolute path and writes it into the entry,
+  because the Plasma session `PATH` usually does not include `~/.local/bin`.
 - A build that includes the single-instance guard (Phase 0, flock on
   `$XDG_RUNTIME_DIR/widdgyy.lock`) — see the warning below.
 
@@ -37,11 +37,11 @@ affected.
 ./scripts/install-kde-autostart.sh install
 ```
 
-This copies the desktop entry to `${XDG_CONFIG_HOME:-$HOME/.config}/autostart/widdgyy.desktop`.
-The entry contains:
+This copies the desktop entry to `${XDG_CONFIG_HOME:-$HOME/.config}/autostart/widdgyy.desktop`
+and resolves the binary to an absolute path. The entry contains:
 
 ```ini
-Exec=widdgyy
+Exec=/home/<user>/.local/bin/widdgyy
 NoDisplay=true
 OnlyShowIn=KDE;
 X-KDE-autostart-after=panel
@@ -59,6 +59,9 @@ Manual equivalent:
 
 ```bash
 install -Dm644 packaging/kde/widdgyy.desktop \
+  "${XDG_CONFIG_HOME:-$HOME/.config}/autostart/widdgyy.desktop"
+# then replace Exec=widdgyy with the absolute path:
+sed -i "s|^Exec=widdgyy$|Exec=$(command -v widdgyy)|" \
   "${XDG_CONFIG_HOME:-$HOME/.config}/autostart/widdgyy.desktop"
 ```
 
@@ -87,6 +90,10 @@ ExecStart=/usr/bin/widdgyy
 Restart=on-failure
 RestartSec=2
 ```
+
+For a local `~/.local/bin` install the installer rewrites `ExecStart` to the
+resolved absolute path; `/usr/bin/widdgyy` is kept when the package provides
+it.
 
 `WIDDGY_PLATFORM=kde` is set because systemd user units do not inherit the full
 Plasma session environment. If your binary predates that override, detection

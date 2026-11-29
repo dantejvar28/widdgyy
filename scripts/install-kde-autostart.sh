@@ -33,8 +33,8 @@ Notes:
   - Per-user only: this script refuses to run as root and never calls sudo.
   - Changes take effect at the next login. Do not enable the systemd unit and
     keep the .desktop entry installed at the same time.
-  - Widdgyy must be on PATH (see scripts/install-local-cli.sh) because the
-    autostart entry uses Exec=widdgyy.
+  - The installer resolves the absolute path of widdgyy and writes it into
+    Exec/ExecStart, because the Plasma session PATH usually omits ~/.local/bin.
 EOF
 }
 
@@ -54,11 +54,15 @@ require_source() {
   [[ -f "${file}" ]] || die "missing packaging file: ${file}"
 }
 
+resolve_binary() {
+  command -v widdgyy 2>/dev/null || true
+}
+
 warn_if_binary_missing() {
-  if ! command -v widdgyy >/dev/null 2>&1; then
+  if [[ -z "$(resolve_binary)" ]]; then
     echo "Warning: 'widdgyy' is not in PATH right now." >&2
-    echo "         Install it first (./scripts/install-local-cli.sh) or add" >&2
-    echo "         ~/.local/bin to the session PATH, otherwise autostart will fail." >&2
+    echo "         Install it first (./scripts/install-local-cli.sh), then rerun this" >&2
+    echo "         script so the absolute path can be written into the entry." >&2
   fi
 }
 
@@ -72,6 +76,15 @@ install_autostart() {
   fi
 
   install -Dm644 "${DESKTOP_SRC}" "${AUTOSTART_FILE}"
+
+  local binary
+  binary="$(resolve_binary)"
+  if [[ -n "${binary}" ]]; then
+    # The Plasma session PATH usually omits ~/.local/bin, so Exec=widdgyy
+    # would fail at login. Store the absolute path resolved here instead.
+    local escaped="${binary//&/\\&}"
+    sed -i "s|^Exec=widdgyy\$|Exec=${escaped}|" "${AUTOSTART_FILE}"
+  fi
 
   echo "Installed: ${AUTOSTART_FILE}"
   echo "Widdgyy will start automatically after the Plasma desktop and panel at the next login."
@@ -87,12 +100,22 @@ install_systemd_unit() {
   require_user
   warn_if_binary_missing
 
-  if [[ ! -x /usr/bin/widdgyy ]]; then
-    echo "Warning: /usr/bin/widdgyy does not exist; the unit's ExecStart will fail." >&2
-    echo "         Install the package (PKGBUILD) or edit ExecStart in ${UNIT_FILE}." >&2
-  fi
-
   install -Dm644 "${UNIT_SRC}" "${UNIT_FILE}"
+
+  if [[ ! -x /usr/bin/widdgyy ]]; then
+    local binary
+    binary="$(resolve_binary)"
+    if [[ -n "${binary}" ]]; then
+      # Local installs live in ~/.local/bin; systemd would not find them by
+      # name, so rewrite ExecStart with the absolute path.
+      local escaped="${binary//&/\\&}"
+      sed -i "s|^ExecStart=/usr/bin/widdgyy\$|ExecStart=${escaped}|" "${UNIT_FILE}"
+      echo "Adjusted ExecStart to ${binary}."
+    else
+      echo "Warning: /usr/bin/widdgyy does not exist and 'widdgyy' is not in PATH." >&2
+      echo "         The unit's ExecStart will fail; install the package or edit ${UNIT_FILE}." >&2
+    fi
+  fi
 
   echo "Installed: ${UNIT_FILE}"
   echo "The unit was NOT enabled. To enable it:"
