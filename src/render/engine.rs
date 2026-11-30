@@ -18,7 +18,10 @@ use wgpu::{
 };
 
 use super::ShadowDraw;
-use super::compositor::{Compositor, MAX_SHADOW_ITEMS, MAX_SHADOW_SLOTS, ShadowItem, VideoFrame};
+use super::compositor::{
+    BackgroundFrame, Compositor, ImageFrame, MAX_SHADOW_ITEMS, MAX_SHADOW_SLOTS, ShadowItem,
+    VideoFrame,
+};
 use super::filter::{FilterCompositor, FilterLayer, LayerItem, LayerSpec, Scissor, SpatialFilter};
 
 pub struct GpuRenderer {
@@ -50,8 +53,13 @@ pub struct GpuRenderer {
     /// Scratch mask for group clip paths, allocated on first use.
     clip_mask: Option<TextureView>,
     blitter: TextureBlitter,
+    /// Physical buffer size in pixels.
     width: u32,
     height: u32,
+    /// Physical pixels per CSS pixel. Scene geometry and regions arrive in CSS
+    /// pixels, so every pass that works in texture coordinates multiplies by
+    /// this value (usually together with the mask scale).
+    render_scale: f64,
 }
 
 impl GpuRenderer {
@@ -60,6 +68,7 @@ impl GpuRenderer {
         surface: Surface<'static>,
         width: u32,
         height: u32,
+        render_scale: f64,
     ) -> Result<Self> {
         let width = width.max(1);
         let height = height.max(1);
@@ -196,10 +205,20 @@ impl GpuRenderer {
             blitter,
             width,
             height,
+            render_scale: sanitize_scale(render_scale),
         })
     }
 
-    pub fn resize(&mut self, width: u32, height: u32) {
+    pub fn resize(&mut self, width: u32, height: u32, render_scale: f64) {
+        let render_scale = sanitize_scale(render_scale);
+        let scale_changed = (render_scale - self.render_scale).abs() > 1e-6;
+        self.render_scale = render_scale;
+        if scale_changed {
+            // Blur slots cache device-space sigmas; a new scale invalidates
+            // every slot even when the texture extent is unchanged.
+            self.shadow_sigmas.fill(None);
+            self.shadow_scissor = None;
+        }
         let width = width.max(1);
         let height = height.max(1);
         if width == self.width && height == self.height {
@@ -312,13 +331,14 @@ impl GpuRenderer {
         region: Option<[f32; 4]>,
     ) -> Result<()> {
         let (width, height) = shadow_extent(self.width, self.height);
-        let scissor = region.and_then(|region| {
-            scaled_scissor(region, crate::app::SHADOW_MASK_SCALE, width, height)
-        });
+        // The shadow mask is rasterized at mask resolution: half resolution
+        // times the render scale of the physical buffer.
+        let mask_scale = crate::app::SHADOW_MASK_SCALE * self.render_scale;
+        let scissor = region.and_then(|region| scaled_scissor(region, mask_scale, width, height));
         // Shadow slots are full resolution even though the blur mask is half
         // resolution, so the final composite needs a separately scaled scissor.
-        let output_scissor =
-            region.and_then(|region| scaled_scissor(region, 1.0, self.width, self.height));
+        let output_scissor = region
+            .and_then(|region| scaled_scissor(region, self.render_scale, self.width, self.height));
         if self.shadow_scissor != scissor {
             self.shadow_sigmas.fill(None);
             self.shadow_scissor = scissor;
@@ -346,13 +366,16 @@ impl GpuRenderer {
         }
 
         for (slot, sigma) in sigmas.iter().enumerate() {
-            if self.shadow_sigmas.get(slot).copied().flatten() == Some(*sigma) {
+            // CSS sigma in device pixels: mask resolution includes the render
+            // scale, so the blur is applied in the same space as the glyphs.
+            let effective_sigma = sigma * mask_scale as f32;
+            if self.shadow_sigmas.get(slot).copied().flatten() == Some(effective_sigma) {
                 continue;
             }
             // Hard shadows skip the blur; the others run at mask resolution,
-            // so their sigma is halved to match.
+            // so their sigma is scaled to match.
             let filter = (*sigma >= HARD_SHADOW_SIGMA).then(|| SpatialFilter::Blur {
-                radius: sigma * crate::app::SHADOW_MASK_SCALE as f32,
+                radius: effective_sigma,
             });
             let mut encoder = self
                 .device
@@ -369,9 +392,10 @@ impl GpuRenderer {
                 output_scissor,
             );
             self.queue.submit(Some(encoder.finish()));
-            self.shadow_sigmas[slot] = Some(*sigma);
+            self.shadow_sigmas[slot] = Some(effective_sigma);
         }
-        self.compositor.set_shadows(&self.queue, &items);
+        self.compositor
+            .set_shadows(&self.queue, &items, self.render_scale);
         Ok(())
     }
 
@@ -395,30 +419,36 @@ impl GpuRenderer {
             .context("Vello backdrop mask rasterization")
     }
 
-    /// Composite the newest video frame and the cached overlay to the surface.
+    /// Composite the newest video/image frame and the cached overlay to the
+    /// surface.
     pub fn render_composite(
         &mut self,
         video: Option<&VideoFrame>,
+        image: Option<&ImageFrame>,
         backdrop_radius: Option<f32>,
         backdrop_region: Option<[f32; 4]>,
     ) -> Result<()> {
         self.compositor
             .prepare_video(&self.device, &self.queue, video);
-        if let (Some(video), Some(radius)) = (video, backdrop_radius) {
+        self.compositor
+            .prepare_image(&self.device, &self.queue, image);
+        let background = match (video, image) {
+            (Some(video), _) => Some(BackgroundFrame::Video(video)),
+            (None, Some(image)) => Some(BackgroundFrame::Image(image)),
+            (None, None) => None,
+        };
+        if let (Some(background), Some(radius)) = (background.as_ref(), backdrop_radius) {
             let (backdrop_width, backdrop_height) = backdrop_extent(self.width, self.height);
+            let mask_scale = crate::app::BACKDROP_MASK_SCALE * self.render_scale;
             let scissor = backdrop_region.and_then(|region| {
-                scaled_scissor(
-                    region,
-                    crate::app::BACKDROP_MASK_SCALE,
-                    backdrop_width,
-                    backdrop_height,
-                )
+                scaled_scissor(region, mask_scale, backdrop_width, backdrop_height)
             });
-            self.compositor.render_video_to(
+            self.compositor.render_background_to(
                 &self.device,
                 &self.queue,
                 &self.backdrop_source_view,
-                video,
+                background,
+                self.render_scale as f32,
                 crate::app::BACKDROP_MASK_SCALE as f32,
                 scissor,
             );
@@ -434,7 +464,7 @@ impl GpuRenderer {
                 LayerSpec {
                     source: &self.backdrop_source_view,
                     filter: Some(SpatialFilter::Blur {
-                        radius: radius * crate::app::BACKDROP_MASK_SCALE as f32,
+                        radius: radius * mask_scale as f32,
                     }),
                     opacity: 1.0,
                     mask: None,
@@ -464,8 +494,14 @@ impl GpuRenderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("widdgyy composite"),
             });
-        self.compositor
-            .encode(&self.device, &self.queue, &mut encoder, &view, video);
+        self.compositor.encode(
+            &self.device,
+            &self.queue,
+            &mut encoder,
+            &view,
+            background,
+            self.render_scale,
+        );
         self.queue.submit(Some(encoder.finish()));
         self.queue.present(frame);
         Ok(())
@@ -637,7 +673,9 @@ impl GpuRenderer {
             target,
             LayerSpec {
                 source,
-                filter: layer.filter,
+                filter: layer
+                    .filter
+                    .map(|filter| scale_filter(filter, self.render_scale)),
                 opacity: layer.opacity,
                 mask: mask.as_ref(),
                 source_premultiplied,
@@ -860,6 +898,36 @@ fn quantize_shadow_sigma(sigma: f32) -> f32 {
     ((sigma.max(0.0) / step).round() * step).max(0.0)
 }
 
+/// A render scale is CSS-to-device pixels; guard against zero/NaN values so a
+/// malformed compositor value can not collapse the buffer.
+fn sanitize_scale(scale: f64) -> f64 {
+    if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    }
+}
+
+/// Filters resolve in CSS pixels; the filter compositor works in physical
+/// texture pixels, so radii and offsets follow the render scale.
+fn scale_filter(filter: SpatialFilter, render_scale: f64) -> SpatialFilter {
+    let scale = render_scale as f32;
+    match filter {
+        SpatialFilter::Blur { radius } => SpatialFilter::Blur {
+            radius: radius * scale,
+        },
+        SpatialFilter::DropShadow {
+            blur,
+            offset,
+            color,
+        } => SpatialFilter::DropShadow {
+            blur: blur * scale,
+            offset: (offset.0 * scale, offset.1 * scale),
+            color,
+        },
+    }
+}
+
 fn scaled_scissor(region: [f32; 4], scale: f64, width: u32, height: u32) -> Option<Scissor> {
     let x0 = (region[0] as f64 * scale).floor().max(0.0) as u32;
     let y0 = (region[1] as f64 * scale).floor().max(0.0) as u32;
@@ -888,7 +956,7 @@ fn nearest_slot(sigmas: &[f32], sigma: f32) -> usize {
 
 #[cfg(test)]
 mod shadow_cache_tests {
-    use super::{quantize_shadow_sigma, scaled_scissor};
+    use super::{SpatialFilter, quantize_shadow_sigma, scale_filter, scaled_scissor};
 
     #[test]
     fn scales_and_clamps_scissors() {
@@ -903,6 +971,40 @@ mod shadow_cache_tests {
             (0, 0, 10, 10)
         );
         assert!(scaled_scissor([2000.0, 0.0, 10.0, 10.0], 1.0, 1920, 1080).is_none());
+    }
+
+    #[test]
+    fn combines_mask_scale_with_render_scale() {
+        // A 100 CSS px region at 0.5 mask scale and 1.25 render scale covers
+        // 62.5 physical mask pixels.
+        let scissor = scaled_scissor([10.0, 20.0, 100.0, 100.0], 0.5 * 1.25, 960, 540).unwrap();
+        assert_eq!(
+            (scissor.x, scissor.y, scissor.width, scissor.height),
+            (6, 12, 63, 63)
+        );
+    }
+
+    #[test]
+    fn scales_spatial_filters_to_device_pixels() {
+        assert_eq!(
+            scale_filter(SpatialFilter::Blur { radius: 8.0 }, 1.25),
+            SpatialFilter::Blur { radius: 10.0 }
+        );
+        assert_eq!(
+            scale_filter(
+                SpatialFilter::DropShadow {
+                    blur: 4.0,
+                    offset: (2.0, -3.0),
+                    color: [0.0, 0.0, 0.0, 1.0],
+                },
+                1.5,
+            ),
+            SpatialFilter::DropShadow {
+                blur: 6.0,
+                offset: (3.0, -4.5),
+                color: [0.0, 0.0, 0.0, 1.0],
+            }
+        );
     }
 
     #[test]

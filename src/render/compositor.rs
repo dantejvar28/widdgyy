@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 use super::filter::Scissor;
 use crate::media::VideoFrameData;
+use vello::peniko::ImageData;
 use wgpu::{
     BindGroup, BindGroupEntry, BindGroupLayout, BindGroupLayoutEntry, BindingResource, BindingType,
     BlendComponent, BlendFactor, BlendOperation, BlendState, Buffer, BufferUsages,
@@ -31,6 +32,8 @@ pub const MAX_SHADOW_SLOTS: usize = 4;
 pub const MAX_SHADOW_ITEMS: usize = 16;
 /// Header vec4 plus one (placement, colour) vec4 pair per shadow.
 const SHADOW_UNIFORM_BYTES: u64 = 16 + 32 * MAX_SHADOW_ITEMS as u64;
+/// Three matrix rows plus the alpha multiplier, one vec4 each.
+const IMAGE_UNIFORM_BYTES: u64 = 64;
 
 /// One CSS text shadow for the overlay pass.
 #[derive(Clone, Copy, Debug)]
@@ -49,6 +52,34 @@ pub struct VideoFrame {
     pub y: f32,
     pub width: f32,
     pub height: f32,
+}
+
+/// One static background image and its composed CSS colour filter.
+pub struct ImageFrame {
+    pub data: Arc<ImageData>,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    /// `(uid, media revision)`; the texture is re-uploaded only when it changes.
+    pub key: (u64, u64),
+    pub color: super::color_filter::ColorFilter,
+}
+
+/// The background painted by the fast compositor: a video quad or a static
+/// image quad. Both feed the same backdrop blur path.
+pub enum BackgroundFrame<'a> {
+    Video(&'a VideoFrame),
+    Image(&'a ImageFrame),
+}
+
+impl BackgroundFrame<'_> {
+    fn rect(&self) -> (f32, f32, f32, f32) {
+        match self {
+            Self::Video(video) => (video.x, video.y, video.width, video.height),
+            Self::Image(image) => (image.x, image.y, image.width, image.height),
+        }
+    }
 }
 
 fn intersect_scissor(a: Scissor, b: Scissor) -> Option<Scissor> {
@@ -73,6 +104,8 @@ pub struct Compositor {
     video_bind_group_layout: BindGroupLayout,
     sampler: Sampler,
     video_pipeline: RenderPipeline,
+    image_bind_group_layout: BindGroupLayout,
+    image_pipeline: RenderPipeline,
     overlay_pipeline: RenderPipeline,
     backdrop_bind_group_layout: BindGroupLayout,
     backdrop_pipeline: RenderPipeline,
@@ -87,6 +120,11 @@ pub struct Compositor {
     video_y_texture: Option<Texture>,
     video_uv_texture: Option<Texture>,
     video_bind_group: Option<BindGroup>,
+    image_texture: Option<Texture>,
+    image_view: Option<TextureView>,
+    image_bind_group: Option<BindGroup>,
+    image_key: Option<(u64, u64)>,
+    image_uniform: Buffer,
 }
 
 impl Compositor {
@@ -98,6 +136,10 @@ impl Compositor {
         let video_shader = device.create_shader_module(ShaderModuleDescriptor {
             label: Some("widdgyy NV12 video shader"),
             source: ShaderSource::Wgsl(include_str!("video.wgsl").into()),
+        });
+        let image_shader = device.create_shader_module(ShaderModuleDescriptor {
+            label: Some("widdgyy RGBA image shader"),
+            source: ShaderSource::Wgsl(include_str!("image.wgsl").into()),
         });
 
         let overlay_bind_group_layout =
@@ -182,6 +224,29 @@ impl Compositor {
                     },
                 ],
             });
+        let image_bind_group_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("widdgyy image bind group layout"),
+                entries: &[
+                    texture_entry(0),
+                    BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: ShaderStages::FRAGMENT,
+                        ty: BindingType::Sampler(SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                    BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: ShaderStages::FRAGMENT,
+                        ty: BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: wgpu::BufferSize::new(IMAGE_UNIFORM_BYTES),
+                        },
+                        count: None,
+                    },
+                ],
+            });
 
         let overlay_pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
             label: Some("widdgyy overlay pipeline layout"),
@@ -193,6 +258,11 @@ impl Compositor {
             bind_group_layouts: &[Some(&video_bind_group_layout)],
             immediate_size: 0,
         });
+        let image_pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+            label: Some("widdgyy image pipeline layout"),
+            bind_group_layouts: &[Some(&image_bind_group_layout)],
+            immediate_size: 0,
+        });
 
         let video_pipeline = make_pipeline(
             device,
@@ -201,6 +271,14 @@ impl Compositor {
             format,
             BlendState::REPLACE,
             "widdgyy NV12 video quad",
+        );
+        let image_pipeline = make_pipeline(
+            device,
+            &image_pipeline_layout,
+            &image_shader,
+            format,
+            BlendState::REPLACE,
+            "widdgyy RGBA image quad",
         );
         let overlay_pipeline = make_pipeline(
             device,
@@ -263,6 +341,12 @@ impl Compositor {
             usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let image_uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("widdgyy image colour uniform"),
+            size: IMAGE_UNIFORM_BYTES,
+            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let (shadow_textures, shadow_views) = create_shadow_slots(device, width, height);
         let overlay_bind_group = create_overlay_bind_group(
             device,
@@ -280,6 +364,8 @@ impl Compositor {
             video_bind_group_layout,
             sampler,
             video_pipeline,
+            image_bind_group_layout,
+            image_pipeline,
             overlay_pipeline,
             backdrop_bind_group_layout,
             backdrop_pipeline,
@@ -294,6 +380,11 @@ impl Compositor {
             video_y_texture: None,
             video_uv_texture: None,
             video_bind_group: None,
+            image_texture: None,
+            image_view: None,
+            image_bind_group: None,
+            image_key: None,
+            image_uniform,
         }
     }
 
@@ -330,16 +421,18 @@ impl Compositor {
     }
 
     /// Upload the shadow list for the next composite, in paint order (later
-    /// items are drawn on top). Offsets are in pixels.
-    pub fn set_shadows(&mut self, queue: &Queue, items: &[ShadowItem]) {
+    /// items are drawn on top). Offsets are in CSS pixels and are converted to
+    /// physical texture pixels with `render_scale`.
+    pub fn set_shadows(&mut self, queue: &Queue, items: &[ShadowItem], render_scale: f64) {
         let count = items.len().min(MAX_SHADOW_ITEMS);
+        let scale = render_scale as f32;
         let mut data = Vec::with_capacity(SHADOW_UNIFORM_BYTES as usize / 4);
         data.extend_from_slice(&[count as f32, 0.0, 0.0, 0.0]);
         for item in items.iter().take(count) {
             let [r, g, b, a] = item.color;
             data.extend_from_slice(&[
-                item.offset[0] / self.width as f32,
-                item.offset[1] / self.height as f32,
+                item.offset[0] * scale / self.width as f32,
+                item.offset[1] * scale / self.height as f32,
                 item.slot as f32,
                 0.0,
                 r,
@@ -360,25 +453,47 @@ impl Compositor {
         }
     }
 
-    /// Draw the prepared video into an offscreen target so it can be blurred.
-    pub fn render_video_to(
+    /// Upload a static background image when its key changed and refresh the
+    /// composed colour-filter uniform. `encode` reuses the prepared bind group.
+    pub fn prepare_image(&mut self, device: &Device, queue: &Queue, image: Option<&ImageFrame>) {
+        if let Some(image) = image {
+            self.upload_image(device, queue, image);
+        }
+    }
+
+    /// Draw the prepared background into an offscreen target so it can be
+    /// blurred. `render_scale` converts CSS to physical pixels and `mask_scale`
+    /// shrinks the result to the backdrop texture resolution.
+    pub fn render_background_to(
         &self,
         device: &Device,
         queue: &Queue,
         target: &TextureView,
-        video: &VideoFrame,
-        scale: f32,
+        background: &BackgroundFrame<'_>,
+        render_scale: f32,
+        mask_scale: f32,
         region: Option<Scissor>,
     ) {
-        let Some(bind_group) = &self.video_bind_group else {
+        let prepared = match background {
+            BackgroundFrame::Video(_) => self
+                .video_bind_group
+                .as_ref()
+                .map(|bind_group| (&self.video_pipeline, bind_group)),
+            BackgroundFrame::Image(_) => self
+                .image_bind_group
+                .as_ref()
+                .map(|bind_group| (&self.image_pipeline, bind_group)),
+        };
+        let Some((pipeline, bind_group)) = prepared else {
             return;
         };
+        let (frame_x, frame_y, frame_width, frame_height) = background.rect();
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("widdgyy backdrop video"),
+            label: Some("widdgyy backdrop background"),
         });
         {
             let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
-                label: Some("widdgyy backdrop video pass"),
+                label: Some("widdgyy backdrop background pass"),
                 color_attachments: &[Some(RenderPassColorAttachment {
                     view: target,
                     depth_slice: None,
@@ -393,25 +508,26 @@ impl Compositor {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            let width = self.width as f32 * scale;
-            let height = self.height as f32 * scale;
-            let x = (video.x * scale).clamp(0.0, width);
-            let y = (video.y * scale).clamp(0.0, height);
-            let draw_width = (video.width * scale).min(width - x).max(0.0);
-            let draw_height = (video.height * scale).min(height - y).max(0.0);
+            let width = self.width as f32 * mask_scale;
+            let height = self.height as f32 * mask_scale;
+            let scale = render_scale * mask_scale;
+            let x = (frame_x * scale).clamp(0.0, width);
+            let y = (frame_y * scale).clamp(0.0, height);
+            let draw_width = (frame_width * scale).min(width - x).max(0.0);
+            let draw_height = (frame_height * scale).min(height - y).max(0.0);
             if draw_width > 0.0 && draw_height > 0.0 {
-                let video_scissor = Scissor {
+                let background_scissor = Scissor {
                     x: x as u32,
                     y: y as u32,
                     width: (draw_width.ceil() as u32).max(1),
                     height: (draw_height.ceil() as u32).max(1),
                 };
                 let scissor = match region {
-                    Some(region) => intersect_scissor(video_scissor, region),
-                    None => Some(video_scissor),
+                    Some(region) => intersect_scissor(background_scissor, region),
+                    None => Some(background_scissor),
                 };
                 if let Some(scissor) = scissor {
-                    pass.set_pipeline(&self.video_pipeline);
+                    pass.set_pipeline(pipeline);
                     pass.set_bind_group(0, bind_group, &[]);
                     pass.set_viewport(x, y, draw_width, draw_height, 0.0, 1.0);
                     pass.set_scissor_rect(scissor.x, scissor.y, scissor.width, scissor.height);
@@ -459,7 +575,8 @@ impl Compositor {
         _queue: &Queue,
         encoder: &mut CommandEncoder,
         target: &TextureView,
-        video: Option<&VideoFrame>,
+        background: Option<BackgroundFrame<'_>>,
+        render_scale: f64,
     ) {
         let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
             label: Some("widdgyy composite"),
@@ -478,19 +595,31 @@ impl Compositor {
             multiview_mask: None,
         });
 
-        if let Some(video) = video
-            && let Some(bind_group) = &self.video_bind_group
-        {
-            let x = video.x.max(0.0).min(self.width as f32);
-            let y = video.y.max(0.0).min(self.height as f32);
-            let width = video.width.min(self.width as f32 - x).max(0.0);
-            let height = video.height.min(self.height as f32 - y).max(0.0);
-            if width > 0.0 && height > 0.0 {
-                pass.set_pipeline(&self.video_pipeline);
-                pass.set_bind_group(0, bind_group, &[]);
-                pass.set_viewport(x, y, width, height, 0.0, 1.0);
-                pass.set_scissor_rect(x as u32, y as u32, width as u32, height as u32);
-                pass.draw(0..3, 0..1);
+        if let Some(background) = background {
+            let prepared = match &background {
+                BackgroundFrame::Video(_) => self
+                    .video_bind_group
+                    .as_ref()
+                    .map(|bind_group| (&self.video_pipeline, bind_group)),
+                BackgroundFrame::Image(_) => self
+                    .image_bind_group
+                    .as_ref()
+                    .map(|bind_group| (&self.image_pipeline, bind_group)),
+            };
+            if let Some((pipeline, bind_group)) = prepared {
+                let (frame_x, frame_y, frame_width, frame_height) = background.rect();
+                let scale = render_scale as f32;
+                let x = (frame_x * scale).max(0.0).min(self.width as f32);
+                let y = (frame_y * scale).max(0.0).min(self.height as f32);
+                let width = (frame_width * scale).min(self.width as f32 - x).max(0.0);
+                let height = (frame_height * scale).min(self.height as f32 - y).max(0.0);
+                if width > 0.0 && height > 0.0 {
+                    pass.set_pipeline(pipeline);
+                    pass.set_bind_group(0, bind_group, &[]);
+                    pass.set_viewport(x, y, width, height, 0.0, 1.0);
+                    pass.set_scissor_rect(x as u32, y as u32, width as u32, height as u32);
+                    pass.draw(0..3, 0..1);
+                }
             }
         }
 
@@ -589,6 +718,76 @@ impl Compositor {
                 },
             );
         }
+    }
+
+    fn upload_image(&mut self, device: &Device, queue: &Queue, image: &ImageFrame) {
+        let width = image.data.width.max(1);
+        let height = image.data.height.max(1);
+        let needs_texture = self.image_key != Some(image.key)
+            || self
+                .image_texture
+                .as_ref()
+                .is_none_or(|texture| texture.width() != width || texture.height() != height);
+        if needs_texture {
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("widdgyy background image"),
+                size: Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&TextureViewDescriptor::default());
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                image.data.data.data(),
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(width * 4),
+                    rows_per_image: Some(height),
+                },
+                Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+            );
+            let bind_group = create_image_bind_group(
+                device,
+                &self.image_bind_group_layout,
+                &view,
+                &self.sampler,
+                &self.image_uniform,
+            );
+            self.image_texture = Some(texture);
+            self.image_view = Some(view);
+            self.image_bind_group = Some(bind_group);
+            self.image_key = Some(image.key);
+        }
+
+        let filter = &image.color;
+        let mut values = Vec::with_capacity(16);
+        for row in 0..3 {
+            values.extend_from_slice(&[
+                filter.matrix[row * 3],
+                filter.matrix[row * 3 + 1],
+                filter.matrix[row * 3 + 2],
+                filter.offset[row],
+            ]);
+        }
+        values.extend_from_slice(&[filter.alpha, 0.0, 0.0, 0.0]);
+        queue.write_buffer(&self.image_uniform, 0, &f32_bytes(&values));
     }
 }
 
@@ -808,6 +1007,33 @@ fn create_video_bind_group(
             BindGroupEntry {
                 binding: 2,
                 resource: BindingResource::Sampler(sampler),
+            },
+        ],
+    })
+}
+
+fn create_image_bind_group(
+    device: &Device,
+    layout: &BindGroupLayout,
+    view: &TextureView,
+    sampler: &Sampler,
+    color_uniform: &Buffer,
+) -> BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("widdgyy image bind group"),
+        layout,
+        entries: &[
+            BindGroupEntry {
+                binding: 0,
+                resource: BindingResource::TextureView(view),
+            },
+            BindGroupEntry {
+                binding: 1,
+                resource: BindingResource::Sampler(sampler),
+            },
+            BindGroupEntry {
+                binding: 2,
+                resource: color_uniform.as_entire_binding(),
             },
         ],
     })

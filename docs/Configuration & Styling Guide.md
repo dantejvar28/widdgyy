@@ -216,6 +216,8 @@ Video("assets/wallpaper.mp4", fit="cover", cls="background")
 
 `fit` accepts `contain`, `cover`, `fill`/`stretch`, `none` and `scale-down`.
 
+A static image can be used as a full-screen wallpaper. When it is the only root image and has no spatial filters, the fast compositor applies its `brightness()`, `contrast()`, `saturate()`, `grayscale()`, `sepia()`, `invert()`, `hue-rotate()` and `opacity()` colour filters in the GPU shader, so `backdrop-filter` over that image works.
+
 ### `HBox` and `VBox`
 
 ```python
@@ -606,7 +608,7 @@ If a family exists but does not ship the exact weight/style (common for display 
 - `box-shadow` (outer and inset, multiple shadows)
 - `text-shadow`
 - `filter`: `blur()`, `drop-shadow()`, `brightness()`, `contrast()`, `grayscale()`, `saturate()`, `sepia()`, `invert()`, `opacity()`, `hue-rotate()`
-- `backdrop-filter` (`blur()` only, video fast path; `-webkit-backdrop-filter` alias)
+- `backdrop-filter` (`blur()` only, single background video or root image on the fast path; `-webkit-backdrop-filter` alias)
 - `mix-blend-mode` (the 16 CSS blend modes; `plus-lighter` maps to normal)
 - `translate`, `rotate`, `scale`
 - `transform`: `translate()`, `translateX()`, `translateY()`, `scale()`, `scaleX()`, `scaleY()`, `rotate()`, `skew()`, `skewX()`, `skewY()`, `matrix()`
@@ -623,7 +625,7 @@ Filter and mask behavior:
 - Layer nesting is capped at 8 levels. Deeper groups are composited flat and a warning is logged once.
 - When a node has several spatial filters, `blur()` wins over `drop-shadow()` and multiple blur radii collapse to the largest one.
 - Spatial filters below `mask-image` or `mix-blend-mode` are painted inline (those properties wrap the subtree in one Vello layer); this is logged once.
-- `backdrop-filter: blur(Npx)` only works with a video wallpaper on the fast path. The largest blur radius in the scene is used; the video is rendered offscreen at 35% resolution with two separable blur iterations, scissored to the union of the backdrop panels, and blended through a panel coverage mask. A scene with spatial filters uses the full layer path, where `backdrop-filter` is ignored.
+- `backdrop-filter: blur(Npx)` works on the fast path with a single background video or a single root background image. The largest blur radius in the scene is used; the background is rendered offscreen at 35% resolution with two separable blur iterations, scissored to the union of the backdrop panels, and blended through a panel coverage mask. A static image may carry colour-only filters (`brightness()`, `contrast()`, `saturate()`, `grayscale()`, `sepia()`, `invert()`, `hue-rotate()`, `opacity()`), which are composed into one shader matrix. Spatial filters, gradients, multiple background layers, nested images, GIFs or any other non-fast-path style use the full layer path, where `backdrop-filter` is ignored. The video fast path rules are unchanged.
 - `mask-image` accepts a comma-separated list of gradients and `url()` masks. `mask-size`, `mask-position`, `mask-repeat` and `mask-mode` (`match-source`, `alpha`, `luminance`) are list-valued and match each layer; missing values repeat from the start of the list. Multiple layers accumulate additively, matching the initial `mask-composite: add`. `match-source` resolves to alpha for CSS images (rasters and gradients). Gradient stops are painted as white with their alpha; a luminance mask multiplies the image's luminance by its alpha.
 - `mask-composite` operators other than additive composition are not implemented.
 - `mix-blend-mode` only blends against content painted earlier in the same Vello scene/group. Blend modes are not carried across offscreen group boundaries.
@@ -750,7 +752,7 @@ This is the complete list of known unsupported or partially supported behavior. 
 - `mask` and `-webkit-mask` shorthands.
 - SVG external masks and `clip-path: url(...)` (not fetched).
 - `filter: url(...)` and reference filters.
-- `backdrop-filter` outside the video fast path, and backdrop functions other than `blur()`.
+- `backdrop-filter` outside the single-video/single-image fast path, and backdrop functions other than `blur()`.
 - Group-nesting effects beyond 8 levels (composited flat with a warning).
 
 ### Animation and transitions
@@ -799,12 +801,13 @@ The renderer is a browser-like painter, not a DOM engine attempt at full CSS con
 - `repeat` centers the pattern and clips partial tiles; `round` rescales to a whole number; `space` discards partials and distributes equal gaps before, between and after tiles.
 - Tiling is capped at 512 tiles per axis to bound work.
 
-### Backdrop and video
+### Backdrop, video and images
 
-- With a background video and no spatial filters, the fast path draws the video as a texture and caches the static overlay.
-- `backdrop-filter: blur()` renders the video offscreen at 35% resolution with two blur iterations and blends it through the panel coverage mask.
+- With a single background video or a single root background image and no spatial filters, the fast path draws the background as a texture and caches the static overlay.
+- `backdrop-filter: blur()` renders that background offscreen at 35% resolution with two blur iterations and blends it through the panel coverage mask.
+- A static root image may carry colour-only filters; they are composed into one matrix in the image shader. Gradients, multiple image layers, nested images, GIFs and spatial-filtered images fall back to the full Vello path, where `backdrop-filter` is ignored.
 - A scene with spatial filters uses the full Vello layer path instead; `backdrop-filter` is ignored there.
-- Without a video wallpaper there is no backdrop to sample on a transparent layer surface, so `backdrop-filter` cannot work without compositor support.
+- Without a video or root image wallpaper there is no backdrop to sample on a transparent layer surface, so `backdrop-filter` cannot work without compositor support.
 
 ## Conformance harness
 

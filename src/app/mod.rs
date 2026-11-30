@@ -17,7 +17,7 @@ use anyhow::{Context, Result};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use vello::Scene as VelloScene;
 use vello::kurbo::{Affine, Rect};
-use vello::peniko::{Color, Fill, Mix};
+use vello::peniko::{Color, Fill, ImageAlphaType, ImageFormat, Mix};
 
 use crate::animation::{self, AnimationSet};
 use crate::api::ApiManager;
@@ -27,7 +27,8 @@ use crate::css::{Axis, Overflow, Preferences, Stylesheet, Viewport, Visibility};
 use crate::layout::LayoutEngine;
 use crate::render::media_painter::media_draw_rect;
 use crate::render::{
-    FilterLayer, MediaStore, Painter, ShadowDraw, VideoFrame, root_spatial_filter,
+    ColorFilter, FilterLayer, ImageFrame, MediaStore, Painter, ShadowDraw, VideoFrame,
+    root_spatial_filter,
 };
 use crate::scene::{MediaKind, Node, NodeKind, Scene};
 use crate::text::TextEngine;
@@ -94,6 +95,9 @@ pub struct Runtime {
     last_animation_sample: Instant,
     auto_config: bool,
     dirty: bool,
+    /// Physical pixels per CSS pixel. Layout and styles stay in CSS units;
+    /// painters and GPU passes multiply by this value.
+    render_scale: f64,
 }
 
 /// What the platform should draw for the current frame.
@@ -106,6 +110,9 @@ pub struct FramePlan {
     /// even without a video (the no-filter full path).
     pub compose: bool,
     pub video: Option<VideoFrame>,
+    /// Static background image for the fast compositor. Mutually exclusive
+    /// with `video`.
+    pub image: Option<ImageFrame>,
     /// True when `Runtime::render_layers()` must be used instead of the single
     /// cached overlay scene. Only set for the full (non-video) path.
     pub filtered: bool,
@@ -164,6 +171,7 @@ impl Runtime {
             last_animation_sample: Instant::now() - Duration::from_secs(1),
             auto_config: false,
             dirty: true,
+            render_scale: viewport.scale_factor.max(0.1) as f64,
         };
         runtime.media.set_base_dir(runtime.config.config_dir());
         runtime.apply_styles_and_layout();
@@ -218,6 +226,34 @@ impl Runtime {
         self.viewport.height = height;
         self.apply_styles_and_layout();
         self.dirty = true;
+    }
+
+    /// Physical pixels per CSS pixel used for rasterization.
+    pub fn render_scale(&self) -> f64 {
+        self.render_scale
+    }
+
+    /// Update the fractional scale. Layout stays logical; styles and layout
+    /// only re-run when the value actually changes (the `resolution` media
+    /// feature depends on it).
+    pub fn set_scale(&mut self, scale: f64) {
+        let scale = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
+        if (self.render_scale - scale).abs() < 1e-4 {
+            return;
+        }
+        self.render_scale = scale;
+        self.viewport.scale_factor = scale as f32;
+        self.apply_styles_and_layout();
+        log::debug!("render scale set to {scale:.3}");
+    }
+
+    /// Scale for a mask rasterized at `mask_scale` of the CSS resolution.
+    fn mask_scale(&self, mask_scale: f64) -> f64 {
+        mask_scale * self.render_scale
     }
 
     fn start_watcher(&mut self) {
@@ -450,9 +486,10 @@ impl Runtime {
         if self.shadow_items.is_empty() {
             return;
         }
-        clear_scene(&mut self.shadow_mask, self.viewport, SHADOW_MASK_SCALE);
+        let scale = self.mask_scale(SHADOW_MASK_SCALE);
+        clear_scene(&mut self.shadow_mask, self.viewport, scale);
         let mut painter = Painter::new(&mut self.text, &mut self.media);
-        painter.paint_text_masks(&self.scene, &mut self.shadow_mask, SHADOW_MASK_SCALE);
+        painter.paint_text_masks(&self.scene, &mut self.shadow_mask, scale);
     }
 
     /// Rasterize the boxes of backdrop-filter panels. The mask is static until
@@ -499,95 +536,143 @@ impl Runtime {
         if radius.is_none() {
             return;
         }
-        clear_scene(&mut self.backdrop_mask, self.viewport, BACKDROP_MASK_SCALE);
+        let scale = self.mask_scale(BACKDROP_MASK_SCALE);
+        clear_scene(&mut self.backdrop_mask, self.viewport, scale);
         let mut painter = Painter::new(&mut self.text, &mut self.media);
-        painter.paint_backdrop_masks(&self.scene, &mut self.backdrop_mask, BACKDROP_MASK_SCALE);
+        painter.paint_backdrop_masks(&self.scene, &mut self.backdrop_mask, scale);
     }
 
-    /// Prepare the next frame. Fast path videos are drawn as a single wgpu
-    /// texture; the Vello overlay is only re-rendered when its content changes.
+    /// Prepare the next frame. Fast path videos and static background images
+    /// are drawn as a single wgpu texture; the Vello overlay is only
+    /// re-rendered when its content changes.
     pub fn prepare_frame(&mut self) -> FramePlan {
-        // Spatial filters need offscreen layers, which the fast video
-        // compositor cannot provide. Fall back to the full Vello path for such
-        // scenes instead of regressing video playback for everyone else.
+        // Spatial filters need offscreen layers, which the fast compositor
+        // cannot provide. Fall back to the full Vello path for such scenes
+        // instead of regressing video playback for everyone else.
         let has_filtered_root = self.scene.roots.iter().any(|root| {
             root_spatial_filter(root).is_some() || crate::render::painter::subtree_has_filter(root)
         });
         self.layers.clear();
 
-        let candidate = self.background_video_node().and_then(|node| {
-            let media = node.media_content()?.clone();
-            let (x, y, width, height) = media_draw_rect(node)?;
-            Some((
-                node.uid,
-                media,
-                node.absolute_x + x,
-                node.absolute_y + y,
-                width,
-                height,
-            ))
-        });
-
-        if !has_filtered_root
-            && let Some((uid, media, x, y, width, height)) = candidate
-            && let Some(image) = self.media.video_data(&media)
-        {
-            if !self.fast_mode {
-                self.fast_mode = true;
-                self.overlay_dirty = true;
-            }
-            let overlay_updated = self.overlay_dirty;
-            // Shadow animation only re-blurs the cached mask, so cap that work
-            // at the frame interval while video keeps compositing.
-            let shadows_due =
-                self.shadows_dirty && self.last_shadow_build.elapsed() >= SHADOW_INTERVAL;
-            let shadows_updated = overlay_updated || shadows_due;
-            if overlay_updated {
-                self.canvas.reset();
-                clear_scene(&mut self.canvas, self.viewport, 1.0);
-                let mut painter = Painter::new(&mut self.text, &mut self.media);
-                painter.inline_shadows = false;
-                painter.paint_filtered(&self.scene, &mut self.canvas, Some(uid));
-                self.overlay_dirty = false;
-            }
-            if shadows_updated {
-                self.rebuild_shadows();
-                if overlay_updated {
-                    self.rebuild_shadow_mask();
-                    self.rebuild_backdrop_mask();
-                }
-                self.shadows_dirty = false;
-                self.last_shadow_build = Instant::now();
-            }
-            self.dirty = false;
-            self.scene.clear_dirty();
-            return FramePlan {
-                fast: true,
-                overlay_updated,
-                shadows_updated,
-                compose: false,
-                video: Some(VideoFrame {
-                    data: image,
+        if !has_filtered_root {
+            let video_candidate = self.background_video_node().and_then(|node| {
+                let media = node.media_content()?.clone();
+                let (x, y, width, height) = media_draw_rect(node)?;
+                Some((
+                    node.uid,
+                    media,
+                    node.absolute_x + x,
+                    node.absolute_y + y,
+                    width,
+                    height,
+                ))
+            });
+            if let Some((uid, media, x, y, width, height)) = video_candidate
+                && let Some(data) = self.media.video_data(&media)
+            {
+                let frame = VideoFrame {
+                    data,
                     x,
                     y,
                     width: width.max(1.0),
                     height: height.max(1.0),
-                }),
-                filtered: false,
-            };
+                };
+                return self.prepare_fast(uid, Some(frame), None);
+            }
+
+            let image_candidate = self.background_image_node().and_then(|node| {
+                let media = node.media_content()?.clone();
+                let (x, y, width, height) = media_draw_rect(node)?;
+                let color = ColorFilter::from_filters(&node.style.effects.filters)?;
+                Some((
+                    node.uid,
+                    media,
+                    node.absolute_x + x,
+                    node.absolute_y + y,
+                    width,
+                    height,
+                    color,
+                ))
+            });
+            if let Some((uid, media, x, y, width, height, color)) = image_candidate
+                && let Some(data) = self.media.image_for(&media.path)
+                && data.format == ImageFormat::Rgba8
+                && data.alpha_type == ImageAlphaType::Alpha
+            {
+                let frame = ImageFrame {
+                    data,
+                    x,
+                    y,
+                    width: width.max(1.0),
+                    height: height.max(1.0),
+                    key: (uid, media.revision),
+                    color,
+                };
+                return self.prepare_fast(uid, None, Some(frame));
+            }
         }
 
         self.fast_mode = false;
         self.prepare_full(has_filtered_root)
     }
 
+    /// Prepare the cached overlay for the fast compositor, skipping the
+    /// background node (the compositor draws it) and refreshing shadows and the
+    /// backdrop mask when needed.
+    fn prepare_fast(
+        &mut self,
+        skip_uid: u64,
+        video: Option<VideoFrame>,
+        image: Option<ImageFrame>,
+    ) -> FramePlan {
+        if !self.fast_mode {
+            self.fast_mode = true;
+            self.overlay_dirty = true;
+        }
+        let overlay_updated = self.overlay_dirty;
+        // Shadow animation only re-blurs the cached mask, so cap that work
+        // at the frame interval while video keeps compositing.
+        let shadows_due = self.shadows_dirty && self.last_shadow_build.elapsed() >= SHADOW_INTERVAL;
+        let shadows_updated = overlay_updated || shadows_due;
+        if overlay_updated {
+            self.canvas.reset();
+            clear_scene(&mut self.canvas, self.viewport, self.render_scale);
+            let mut painter = Painter::new(&mut self.text, &mut self.media);
+            painter.inline_shadows = false;
+            painter.scale = self.render_scale;
+            painter.paint_filtered(&self.scene, &mut self.canvas, Some(skip_uid));
+            self.overlay_dirty = false;
+        }
+        if shadows_updated {
+            self.rebuild_shadows();
+            if overlay_updated {
+                self.rebuild_shadow_mask();
+                self.rebuild_backdrop_mask();
+            }
+            self.shadows_dirty = false;
+            self.last_shadow_build = Instant::now();
+        }
+        self.dirty = false;
+        self.scene.clear_dirty();
+        FramePlan {
+            fast: true,
+            overlay_updated,
+            shadows_updated,
+            compose: false,
+            video,
+            image,
+            filtered: false,
+        }
+    }
+
     fn prepare_full(&mut self, has_filtered_root: bool) -> FramePlan {
         self.canvas.reset();
-        clear_scene(&mut self.canvas, self.viewport, 1.0);
+        clear_scene(&mut self.canvas, self.viewport, self.render_scale);
 
         if !has_filtered_root {
             let mut painter = Painter::new(&mut self.text, &mut self.media);
             painter.inline_shadows = false;
+            painter.scale = self.render_scale;
             painter.paint(&self.scene, &mut self.canvas);
             self.rebuild_shadows();
             self.rebuild_shadow_mask();
@@ -603,12 +688,14 @@ impl Runtime {
                 shadows_updated: true,
                 compose: true,
                 video: None,
+                image: None,
                 filtered: false,
             };
         }
 
         let mut layers = Vec::with_capacity(self.scene.roots.len());
         let mut painter = Painter::new(&mut self.text, &mut self.media);
+        painter.scale = self.render_scale;
         painter.paint_layers(&self.scene, &mut layers);
         self.layers = layers;
         self.overlay_dirty = false;
@@ -620,6 +707,7 @@ impl Runtime {
             shadows_updated: false,
             compose: false,
             video: None,
+            image: None,
             filtered: true,
         }
     }
@@ -666,6 +754,39 @@ impl Runtime {
         Some(video)
     }
 
+    /// A single static background image that can use the fast compositor.
+    ///
+    /// Only a root image qualifies: nested images stay on the full Vello path
+    /// (and therefore do not get backdrop blur). The image must be the lowest
+    /// root, no video may appear anywhere, and its own style may only use
+    /// colour filters. GIFs are animated and are handled by the overlay.
+    fn background_image_node(&self) -> Option<&Node> {
+        let mut image = None;
+        for root in &self.scene.roots {
+            if let NodeKind::Media(media) = &root.kind
+                && media.kind == MediaKind::Image
+            {
+                if image.is_some() {
+                    return None;
+                }
+                image = Some(root);
+            }
+        }
+        let image = image?;
+        if !fast_style_ok_image(image) {
+            return None;
+        }
+        for root in &self.scene.roots {
+            if root.uid != image.uid && root.z_index <= image.z_index {
+                return None;
+            }
+        }
+        if self.scene.roots.iter().any(|root| has_video(root, None)) {
+            return None;
+        }
+        Some(image)
+    }
+
     pub fn needs_animation(&self) -> bool {
         fn node_animated(node: &crate::scene::Node) -> bool {
             match &node.kind {
@@ -708,6 +829,17 @@ fn has_video(node: &Node, skip_uid: Option<u64>) -> bool {
 }
 
 fn fast_style_ok(node: &Node) -> bool {
+    fast_style_ok_impl(node, false)
+}
+
+/// Static background images may carry colour-only filters, which the image
+/// shader applies. Spatial filters still need the full Vello path.
+fn fast_style_ok_image(node: &Node) -> bool {
+    fast_style_ok_impl(node, true)
+        && !crate::render::has_spatial_filter(&node.style.effects.filters)
+}
+
+fn fast_style_ok_impl(node: &Node, allow_color_filters: bool) -> bool {
     let style = &node.style;
     if !node.visible
         || style.display == crate::css::Display::None
@@ -722,7 +854,7 @@ fn fast_style_ok(node: &Node) -> bool {
         || style.effects.scale.is_some()
         || style.effects.clip_path != ClipPath::None
         || !style.effects.box_shadows.is_empty()
-        || !style.effects.filters.is_empty()
+        || (!allow_color_filters && !style.effects.filters.is_empty())
         || !style.effects.backdrop_filters.is_empty()
         || style.effects.mix_blend_mode != Mix::Normal
         || !style.animations.is_empty()

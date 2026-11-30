@@ -1,0 +1,19 @@
+# KDE Plasma autostart entry (per-user: copy to ~/.config/autostart/).
+#
+# Why this must run after the panel/plasmashell:
+# KWin gives a layer-shell surface its window type from the layer namespace.
+# Widdgyy uses the "desktop" namespace, so KWin only classifies it as a
+# Desktop window in the Below layer once plasmashell's desktop window already
+# exists. Starting earlier makes KWin create the surface before the Plasma
+# desktop and panel, which can leave widdgyy above normal windows, below the
+# wallpaper, or hidden when plasmashell restarts. X-KDE-autostart-after=panel
+# and phase 2 make KDE launch it after the desktop and panel are up.
+[Desktop Entry]
+Type=Application
+Name=Widdgyy
+Comment=GPU-accelerated Wayland layer-shell wallpaper engine
+Exec=widdgyy
+NoDisplay=true
+OnlyShowIn=KDE;
+X-KDE-autostart-after=panel
+X-KDE-autostart-phase=2
